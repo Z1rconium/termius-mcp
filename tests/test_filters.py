@@ -139,10 +139,11 @@ def test_host_list_budget_suggests_a_query():
 
 def _import_with(env):
     import os, subprocess, sys
+    mod = "server_win" if sys.platform == "win32" else "server"
     full = {k: v for k, v in os.environ.items() if not k.startswith("TERMIUS_MAX_")}
     full.update(env)
     return subprocess.run([sys.executable, "-W", "ignore", "-c",
-                           "import server; print(server.MAX_OUTPUT_CHARS, server.MAX_LINE_CHARS)"],
+                           f"import {mod}; print({mod}.MAX_OUTPUT_CHARS, {mod}.MAX_LINE_CHARS)"],
                           cwd=os.path.dirname(server.__file__), env=full,
                           capture_output=True, text=True, timeout=60)
 

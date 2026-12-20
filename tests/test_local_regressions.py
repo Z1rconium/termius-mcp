@@ -224,11 +224,12 @@ def test_unlocated_anchor_after_resize_is_reported(bridge, term, monkeypatch):
 def _advertised_tools(keychain_env):
     import json, os, subprocess, sys
     from pathlib import Path
+    mod = "server_win" if sys.platform == "win32" else "server"
     env = {k: v for k, v in os.environ.items() if k != "TERMIUS_ENABLE_KEYCHAIN"}
     if keychain_env is not None:
         env["TERMIUS_ENABLE_KEYCHAIN"] = keychain_env
-    code = ("import asyncio, json, server; "
-            "print(json.dumps(sorted(t.name for t in asyncio.run(server.mcp.list_tools()))))")
+    code = (f"import asyncio, json, {mod}; "
+            f"print(json.dumps(sorted(t.name for t in asyncio.run({mod}.mcp.list_tools()))))")
     res = subprocess.run([sys.executable, "-W", "ignore", "-c", code], env=env, timeout=60,
                          cwd=Path(server.__file__).parent, capture_output=True, text=True, check=True)
     return json.loads(res.stdout.strip().splitlines()[-1])

@@ -12,22 +12,25 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # Same pins as the inline script header in server.py and requirements.lock.
 dependencies = ["mcp==1.27.0", "websockets==17.2"]
-classifiers = ["Operating System :: MacOS", "Programming Language :: Python :: 3"]
+classifiers = ["Operating System :: MacOS", "Operating System :: Microsoft :: Windows", "Programming Language :: Python :: 3"]
 
 [project.urls]
 Repository = "https://github.com/dk23lhl/termius-mcp"
 
 [project.scripts]
 termius-mcp = "termius_mcp.server:main"
+termius-mcp-win = "termius_mcp.server_win:main"
 
-# The checkout stays flat (server.py next to the two renderer scripts it reads, as
-# existing client configurations expect); the wheel places the same three files in a
-# termius_mcp package. server.py finds the scripts next to itself in both layouts.
+# The checkout stays flat (server.py / server_win.py next to the two renderer
+# scripts they read, as existing client configurations expect); the wheel places
+# the same files in a termius_mcp package. Each server finds the scripts next to
+# itself in both layouts.
 [tool.hatch.build.targets.wheel]
 bypass-selection = true
 
 [tool.hatch.build.targets.wheel.force-include]
 "server.py" = "termius_mcp/server.py"
+"server_win.py" = "termius_mcp/server_win.py"
 "bridge.js" = "termius_mcp/bridge.js"
 "native.js" = "termius_mcp/native.js"
 
@@ -35,7 +38,7 @@ bypass-selection = true
 # cache key changes; by default only pyproject.toml counts, so an edited server.py or
 # renderer script would keep running the old build.
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "server.py" }, { file = "bridge.js" }, { file = "native.js" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "server.py" }, { file = "server_win.py" }, { file = "bridge.js" }, { file = "native.js" }]
 
 [tool.hatch.build.targets.sdist]
-include = ["server.py", "bridge.js", "native.js", "README.md", "LICENSE", "requirements*.lock"]
+include = ["server.py", "server_win.py", "bridge.js", "native.js", "README.md", "LICENSE", "requirements*.lock"]

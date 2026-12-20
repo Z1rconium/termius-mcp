@@ -20,3 +20,25 @@ TERMIUS_HOSTKEY = "ask"
 # Optional: set to "0" to disable reopening a closed Termius main window when CDP is already open.
 # TERMIUS_AUTO_WAKE = "1"
 # TERMIUS_WAKE_TIMEOUT = "8"
+
+# --- Windows (Termius MSIX/Store build) -------------------------------------
+# Start Termius with the debug port via windows/start-termius-debug.ps1 first,
+# then merge this table instead of the one above (same tool set and env vars):
+# [mcp_servers.termius]
+# command = "C:\\Users\\me\\termius-mcp\\.venv\\Scripts\\python.exe"
+# args = ["C:\\Users\\me\\termius-mcp\\server_win.py"]
+# startup_timeout_sec = 20
+# tool_timeout_sec = 660
+# enabled_tools = ["list_hosts", "list_terminal_sessions", "read_terminal", "connect_host", "claim_terminal", "release_terminal", "run_command", "send_text", "send_key", "switch_terminal", "close_terminal", "list_sftp_sessions", "open_sftp", "sftp_upload", "sftp_transfer_status"]
+# [mcp_servers.termius.env]
+# TERMIUS_CDP_PORT = "9222"
+# TERMIUS_HOSTKEY = "ask"
+# Optional: pin an exact Termius install (default matches any Crystalnix.Termius_*
+# package directory under C:\\Program Files\\WindowsApps, so Store updates keep working).
+# TERMIUS_EXE = "C:\\Program Files\\WindowsApps\\Crystalnix.Termius_10.4.1.0_x64__0m0t0j9spf6x8\\app\\Termius.exe"
+# Optional: lock directory (default %USERPROFILE%\\.termius-mcp-locks).
+# TERMIUS_LOCK_DIR = "C:\\Users\\me\\.termius-mcp-locks"
+# Optional: upload roots are ';'-separated on Windows (os.pathsep).
+# TERMIUS_UPLOAD_ROOTS = "C:\\Users\\me\\uploads;D:\\data"
+# Optional: auto-wake is OFF by default on Windows; opt in with "1" (experimental).
+# TERMIUS_AUTO_WAKE = "0"

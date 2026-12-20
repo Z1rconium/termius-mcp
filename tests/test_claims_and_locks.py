@@ -1,7 +1,7 @@
 """Tab claims (who may type) and per-tab call locks (one input call at a time)."""
-import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -13,6 +13,16 @@ from conftest import foreign_claim, run
 
 TAB = "aaaa1111-0000-0000-0000-000000000001"
 S = {"id": TAB, "name": "Local Terminal"}
+
+# The module under test: server_win.py on Windows, server.py elsewhere (conftest
+# aliases it, but child processes import it by name).
+MOD = "server_win" if sys.platform == "win32" else "server"
+ROOT = os.path.dirname(os.path.abspath(server.__file__))
+
+# Permission-bit and symlink semantics are POSIX-only; the Windows port
+# deliberately relies on the per-user profile ACLs instead.
+posix_only = pytest.mark.skipif(sys.platform == "win32",
+                                reason="POSIX permission/symlink semantics do not apply on Windows")
 
 
 # ---- claims ---------------------------------------------------------------
@@ -75,6 +85,7 @@ def test_claim_path_cannot_escape_lock_dir(lockdir):
     assert p.parent == lockdir
 
 
+@posix_only
 def test_lock_dir_is_created_private(tmp_path, monkeypatch):
     fresh = tmp_path / "fresh"
     monkeypatch.setattr(server, "LOCK_DIR", fresh)
@@ -83,6 +94,7 @@ def test_lock_dir_is_created_private(tmp_path, monkeypatch):
     assert oct(fresh.stat().st_mode & 0o777) == "0o700"
 
 
+@posix_only
 def test_lock_dir_open_to_others_is_refused(tmp_path, monkeypatch):
     """A pre-existing directory others can enter (e.g. created first by another local
     user under /tmp) is refused rather than used."""
@@ -98,6 +110,7 @@ def test_lock_dir_open_to_others_is_refused(tmp_path, monkeypatch):
     assert list(shared.iterdir()) == []
 
 
+@posix_only
 def test_lock_dir_symlink_is_refused(tmp_path, monkeypatch):
     real = tmp_path / "real"
     real.mkdir(mode=0o700)
@@ -110,6 +123,7 @@ def test_lock_dir_symlink_is_refused(tmp_path, monkeypatch):
     assert list(real.iterdir()) == []
 
 
+@posix_only
 def test_planted_symlinks_are_never_written_through(lockdir, tmp_path):
     """Regression: claim and opened-tab records were written via fixed temp names
     (<tab>.tmp / <tab>.otmp) that followed a planted symlink and overwrote its target."""
@@ -124,6 +138,7 @@ def test_planted_symlinks_are_never_written_through(lockdir, tmp_path):
     assert server._read_opened(TAB)["token"] == server.OWNER["token"]
 
 
+@posix_only
 def test_symlinked_claim_file_is_refused_not_followed(lockdir, tmp_path):
     forged = tmp_path / "forged.json"
     forged.write_text(json.dumps({**server.OWNER, "since": time.time(), "last": time.time()}))
@@ -173,9 +188,9 @@ def test_different_tabs_do_not_block_each_other(lockdir):
 
 def test_lock_is_exclusive_across_processes(lockdir):
     holder = subprocess.Popen([sys.executable, "-c", (
-        "import fcntl,os,sys,time;"
-        f"fd=os.open({str(lockdir / (TAB + '.lock'))!r},os.O_RDWR|os.O_CREAT);"
-        "fcntl.flock(fd,fcntl.LOCK_EX);print('held',flush=True);time.sleep(30)")],
+        f"import sys; sys.path.insert(0, {ROOT!r}); import {MOD} as srv, os, time;"
+        f"fd=os.open({str(lockdir / (TAB + '.lock'))!r}, os.O_RDWR | os.O_CREAT);"
+        "srv.fcntl.flock(fd, srv.fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)")],
         stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"
@@ -193,9 +208,9 @@ def test_lock_is_exclusive_across_processes(lockdir):
 def test_lock_survives_holder_crash(lockdir):
     """flock is released by the kernel when the holder dies, so no stale lock file."""
     holder = subprocess.Popen([sys.executable, "-c", (
-        "import fcntl,os;"
-        f"fd=os.open({str(lockdir / (TAB + '.lock'))!r},os.O_RDWR|os.O_CREAT);"
-        "fcntl.flock(fd,fcntl.LOCK_EX);os._exit(0)")])
+        f"import sys; sys.path.insert(0, {ROOT!r}); import {MOD} as srv, os;"
+        f"fd=os.open({str(lockdir / (TAB + '.lock'))!r}, os.O_RDWR | os.O_CREAT);"
+        "srv.fcntl.flock(fd, srv.fcntl.LOCK_EX); os._exit(0)")])
     holder.wait()
 
     async def go():
@@ -212,17 +227,27 @@ def _owner_session(label):
     if label is not None:
         env["TERMIUS_MCP_SESSION_LABEL"] = label
     res = subprocess.run([sys.executable, "-W", "ignore", "-c",
-                          "import server; print(server.OWNER['session'])"],
-                         cwd=os.path.dirname(server.__file__), env=env, timeout=60,
+                          f"import {MOD}; print({MOD}.OWNER['session'])"],
+                         cwd=ROOT, env=env, timeout=60,
                          capture_output=True, text=True, check=True)
     return res.stdout.strip().splitlines()[-1]
 
 
+def _default_label_ok(label):
+    """The default label names the client process that spawned the server.
+    Through Windows venv redirector launchers an extra process layer sits between
+    the client and the server, so the parent pid is the redirector's; only the
+    label shape (not the tmpdir basename) can be asserted there."""
+    if sys.platform == "win32":
+        return re.fullmatch(r"client-pid-\d+", label) is not None
+    return label == f"client-pid-{os.getpid()}"
+
+
 def test_owner_label_names_the_client_process_not_tmpdir():
-    assert _owner_session(None) == f"client-pid-{os.getpid()}"
+    assert _default_label_ok(_owner_session(None))
 
 
 def test_owner_label_can_be_set_and_is_bounded():
     assert _owner_session("codex: deploy box") == "codex: deploy box"
     assert _owner_session("x" * 200) == "x" * 64
-    assert _owner_session("   ") == f"client-pid-{os.getpid()}"
+    assert _default_label_ok(_owner_session("   "))

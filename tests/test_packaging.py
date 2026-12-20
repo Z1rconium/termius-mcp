@@ -11,7 +11,7 @@ import server
 from smoke_mcp_stdio import DEFAULT_TOOLS
 
 ROOT = Path(server.__file__).resolve().parent
-PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
+PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 
 def _pins(lines):
@@ -19,41 +19,47 @@ def _pins(lines):
                 for x in lines if re.match(r"\s*[A-Za-z0-9_.-]+==", x))
 
 
-def test_wheel_maps_the_server_and_both_renderer_scripts_into_the_package():
+def test_wheel_maps_the_servers_and_both_renderer_scripts_into_the_package():
     include = PYPROJECT["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
-    assert include == {f: f"termius_mcp/{f}" for f in ("server.py", "bridge.js", "native.js")}
-    # Exactly the scripts server.py reads next to itself.
-    assert server.BRIDGE == ((ROOT / "bridge.js").read_text() + ";\n" + (ROOT / "native.js").read_text())
+    assert include == {f: f"termius_mcp/{f}"
+                       for f in ("server.py", "server_win.py", "bridge.js", "native.js")}
+    # Exactly the scripts the servers read next to themselves.
+    assert server.BRIDGE == ((ROOT / "bridge.js").read_text(encoding="utf-8") + ";\n"
+                             + (ROOT / "native.js").read_text(encoding="utf-8"))
 
 
 def test_console_entry_point_targets_main():
-    assert PYPROJECT["project"]["scripts"] == {"termius-mcp": "termius_mcp.server:main"}
+    scripts = PYPROJECT["project"]["scripts"]
+    assert scripts["termius-mcp"] == "termius_mcp.server:main"
+    assert scripts["termius-mcp-win"] == "termius_mcp.server_win:main"
     assert callable(server.main)
 
 
 def test_runtime_pins_agree_across_pyproject_script_header_and_lock():
     declared = _pins(PYPROJECT["project"]["dependencies"])
-    header = re.search(r"# dependencies = \[(.*)\]", (ROOT / "server.py").read_text()).group(1)
-    assert _pins(x.strip(' "') for x in header.split(",")) == declared
-    lock = _pins((ROOT / "requirements.lock").read_text().splitlines())
+    for fname in ("server.py", "server_win.py"):
+        header = re.search(r"# dependencies = \[(.*)\]", (ROOT / fname).read_text(encoding="utf-8")).group(1)
+        assert _pins(x.strip(' "') for x in header.split(",")) == declared, fname
+    lock = _pins((ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines())
     assert all(lock.get(name) == version for name, version in declared.items())
     assert "pytest" not in lock
 
 
 def test_dev_lock_adds_test_tools_on_top_of_the_runtime_lock():
-    lines = (ROOT / "requirements-dev.lock").read_text().splitlines()
+    lines = (ROOT / "requirements-dev.lock").read_text(encoding="utf-8").splitlines()
     assert "-r requirements.lock" in lines
     assert "pytest" in _pins(lines)
 
 
 def test_default_tool_set_matches_the_codex_example():
-    example = tomllib.loads((ROOT / "codex-mcp.toml.example").read_text())
+    example = tomllib.loads((ROOT / "codex-mcp.toml.example").read_text(encoding="utf-8"))
     assert set(example["mcp_servers"]["termius"]["enabled_tools"]) == DEFAULT_TOOLS
 
 
 def test_smoke_script_accepts_the_checkout_server():
+    target = ROOT / ("server_win.py" if sys.platform == "win32" else "server.py")
     res = subprocess.run([sys.executable, str(ROOT / "tests" / "smoke_mcp_stdio.py"),
-                          sys.executable, "-W", "ignore", str(ROOT / "server.py")],
+                          sys.executable, "-W", "ignore", str(target)],
                          capture_output=True, text=True, timeout=60)
     assert res.returncode == 0, res.stderr[-2000:]
     assert "default_set=ok" in res.stdout
@@ -77,8 +83,8 @@ import shutil
 
 import pytest
 
-PLUGIN = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
-MARKET = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+PLUGIN = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+MARKET = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
 
 
 def test_plugin_runs_the_packaged_command_with_the_runtime_lock():
@@ -98,7 +104,7 @@ def test_uv_rebuilds_when_the_shipped_sources_change():
 
 def test_plugin_settings_map_onto_variables_the_server_reads():
     env = PLUGIN["mcpServers"]["termius"]["env"]
-    source = (ROOT / "server.py").read_text()
+    source = (ROOT / "server.py").read_text(encoding="utf-8")
     for name in env:
         assert f'os.environ.get("{name}"' in source, name
     used = {v[len("${user_config."):-1] for v in env.values()}
@@ -125,14 +131,14 @@ def test_claude_plugin_validate_strict_passes(target):
 
 # ---- versions and CI ----------------------------------------------------------
 
-WORKFLOW = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
+WORKFLOW = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
 
 
 def test_javascript_manifests_carry_the_package_version():
     """npm needs semver, so 0.5.0.dev0 is written 0.5.0-dev.0 there."""
     expected = re.sub(r"\.dev(\d+)$", r"-dev.\1", PYPROJECT["project"]["version"])
-    package = json.loads((ROOT / "package.json").read_text())
-    lock = json.loads((ROOT / "package-lock.json").read_text())
+    package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    lock = json.loads((ROOT / "package-lock.json").read_text(encoding="utf-8"))
     assert package["version"] == lock["version"] == lock["packages"][""]["version"] == expected
 
 

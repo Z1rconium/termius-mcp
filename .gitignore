@@ -22,3 +22,4 @@ tests-python.xml
 tests-node.tap
 codex-mcp.toml
 config.toml*
+dsh-bundle/

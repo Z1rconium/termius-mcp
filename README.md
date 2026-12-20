@@ -13,12 +13,13 @@ screenshots and clicks.
 
 This community adaptation of
 [deltaguita/termius-mcp](https://github.com/deltaguita/termius-mcp) targets
-**macOS Termius 9.38.1 and 10.4.1**. It is not an official Termius integration.
+**macOS Termius 9.38.1 and 10.4.1** and **Windows 10/11 Termius 10.4.1 (MSIX,
+Microsoft Store)**. It is not an official Termius integration.
 
 The adapter uses Termius's existing sessions and native transfer queue through
 its local debugging interface. It does not create a separate SSH/SFTP client.
 A running Termius that reports another version is rejected before anything is
-injected; Windows and Linux desktop support have not been implemented.
+injected; Linux desktop support has not been implemented.
 
 ## Why pair it with Computer Use?
 
@@ -72,6 +73,11 @@ filtering does not redact secrets printed by a remote command in the terminal.
 ## Requirements
 
 - macOS, with **Termius 9.38.1 or 10.4.1** installed at `/Applications/Termius.app`.
+- Windows 10/11, with **Termius 10.4.1 (MSIX, Microsoft Store)**, driven through
+  `server_win.py`. On Windows, Termius must be started with the bundled
+  `windows/start-termius-debug.ps1` script, which uses `Invoke-CommandInDesktopPackage`
+  to launch Termius inside its MSIX package context with
+  `--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222`.
 - Python 3.11 or newer; Python 3.12 was used for validation.
 - Saved Termius hosts and access already configured by you.
 - Node.js 20 or newer only for the JavaScript development tests; Node.js 24 was
@@ -107,6 +113,14 @@ configurations below. If you use a `git+https://` source pinned to a reviewed
 commit, point `--constraints` to the lock file from that same checkout; `uvx` does
 not discover `requirements.lock` automatically.
 
+On Windows, run the server with `python server_win.py` instead of `server.py`, or
+install the package and use the `termius-mcp-win` command (macOS keeps `termius-mcp`
+/ `server.py`). Set `TERMIUS_EXE` to override the Termius.exe path; by default the
+server matches any `Crystalnix.Termius_*` package directory under WindowsApps, so a
+Microsoft Store update no longer requires a configuration change. The lock directory
+defaults to `%USERPROFILE%\.termius-mcp-locks` on Windows (override with
+`TERMIUS_LOCK_DIR`).
+
 ### Enable Termius access when needed
 
 Save your work and **quit Termius first**. Restarting it disconnects existing
@@ -137,12 +151,42 @@ and waits for it to initialize (`TERMIUS_AUTO_WAKE=0` disables this;
 `TERMIUS_WAKE_TIMEOUT` sets the wait limit in seconds, default `8`). Read
 [SECURITY.md](SECURITY.md) before enabling access.
 
+On Windows, quit Termius and start it with the bundled script instead:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\start-termius-debug.ps1
+```
+
+The script uses `Invoke-CommandInDesktopPackage` to launch Termius inside its MSIX
+package context with `--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222`.
+Confirm the listener is `127.0.0.1:9222` before continuing; the same loopback
+warning as on macOS applies.
+
+### Windows differences and limitations
+
+- **Auto-wake is disabled by default on Windows.** Set `TERMIUS_AUTO_WAKE=1` to
+  enable it; it reopens the main window through PowerShell
+  `Invoke-CommandInDesktopPackage` and is experimental.
+- `sftp_upload` local paths on Windows use the forward-slash form (for example
+  `C:/Users/name/file.txt`); remote directories remain POSIX-style.
+- The upload protection list additionally refuses `~\AppData\Roaming\Termius`,
+  `~\AppData\Local\Termius` and the MSIX package data directory on Windows.
+
 ### Configure Codex
 
 Merge [codex-mcp.toml.example](codex-mcp.toml.example) into `~/.codex/config.toml`.
 Replace both `/absolute/path/to/termius-mcp` placeholders with the absolute path
 to your checkout. Preserve unrelated configuration and do not enable this adapter
 and the upstream server together; they share a lock directory and the same Termius window.
+
+On Windows, the equivalent configuration uses `.venv\Scripts\python.exe` and
+`server_win.py`:
+
+```toml
+# [mcp_servers.termius]
+# command = "C:\\absolute\\path\\to\\termius-mcp\\.venv\\Scripts\\python.exe"
+# args = ["C:\\absolute\\path\\to\\termius-mcp\\server_win.py"]
+```
 
 Restart or reload your client if it has not loaded the new server. In Codex,
 `/mcp` displays connected servers. An MCP configuration does not create a

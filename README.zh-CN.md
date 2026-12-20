@@ -8,7 +8,7 @@
 保留你已配置的主机和熟悉的 Termius 窗口，让 Agent 通过明确的会话 ID、终端文本和传输状态完成重复操作。
 
 本项目基于 [deltaguita/termius-mcp](https://github.com/deltaguita/termius-mcp)，
-适配 **macOS 上的 Termius 9.38.1 与 10.4.1**，属于社区项目，与 Termius 官方无隶属关系。
+适配 **macOS 上的 Termius 9.38.1 与 10.4.1** 以及 **Windows 10/11 上的 Termius 10.4.1（MSIX，Microsoft Store）**，属于社区项目，与 Termius 官方无隶属关系。
 
 ## 它改善了 Computer Use 的哪些痛点？
 
@@ -37,12 +37,16 @@ Computer Use 适合导航界面、选择面板和处理弹窗。终端操作还�
 - 通过原生 SFTP 队列上传单个普通文件，跟踪进度、错误及最终状态。
 
 这里直接操作 Termius 已有的会话与传输队列，没有另建独立 SSH/SFTP 客户端。
-正在运行的 Termius 若报告其他版本，会在注入任何代码前被拒绝；尚未实现 Windows、Linux 桌面版支持。
+正在运行的 Termius 若报告其他版本，会在注入任何代码前被拒绝；尚未实现 Linux 桌面版支持。
 
 ## 安装与使用
 
-需要安装在 `/Applications/Termius.app` 的 Termius 9.38.1 或 10.4.1，以及 Python 3.11 以上版本。
-验证环境使用 Python 3.12。Node.js 仅用于开发测试，运行 MCP 不需要它。
+需要安装在 `/Applications/Termius.app` 的 Termius 9.38.1 或 10.4.1（macOS），
+或 Windows 10/11 上的 Termius 10.4.1（MSIX，Microsoft Store，通过 `server_win.py` 驱动），
+以及 Python 3.11 以上版本。验证环境使用 Python 3.12。Node.js 仅用于开发测试，运行 MCP 不需要它。
+Windows 上必须用附带的 `windows/start-termius-debug.ps1` 脚本启动 Termius：该脚本通过
+`Invoke-CommandInDesktopPackage` 在 MSIX 包上下文中以
+`--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222` 启动 Termius。
 
 ```sh
 git clone https://github.com/dk23lhl/termius-mcp.git
@@ -62,6 +66,11 @@ uvx --from /absolute/path/to/termius-mcp --constraints /absolute/path/to/termius
 `.venv/bin/python …/server.py`。若使用固定到已审查提交的 `git+https://` 来源，`--constraints` 也必须指向
 该检出版本对应的锁文件；`uvx` 不会自动发现 `requirements.lock`。
 
+Windows 上改用 `python server_win.py` 运行，或安装软件包后使用 `termius-mcp-win` 命令
+（macOS 仍为 `termius-mcp` / `server.py`）。可用环境变量 `TERMIUS_EXE` 覆盖 Termius.exe 路径；
+默认会自动匹配 WindowsApps 下任意版本的 `Crystalnix.Termius_*` 包目录，商店更新后无需修改配置。
+Windows 上锁目录默认为 `%USERPROFILE%\.termius-mcp-locks`（可用 `TERMIUS_LOCK_DIR` 覆盖）。
+
 先保存工作并退出 Termius，再按需开启本机调试接口。重启会断开现有终端连接。
 
 ```sh
@@ -75,8 +84,34 @@ lsof -nP -iTCP:9222 -sTCP:LISTEN
 （`open -g -a /Applications/Termius.app`）并等待页面初始化完成（设置 `TERMIUS_AUTO_WAKE=0` 可关闭，
 `TERMIUS_WAKE_TIMEOUT` 可调整等待秒数，默认 `8`）。详见 [安全说明](SECURITY.md)。
 
+Windows 上则退出 Termius 后用附带脚本启动：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\start-termius-debug.ps1
+```
+
+确认只监听 `127.0.0.1:9222` 后再使用；回环地址不提供身份认证，与 macOS 的警告相同。
+
+Windows 上的差异与限制：
+
+- **自动唤醒（auto-wake）在 Windows 上默认关闭**。设置 `TERMIUS_AUTO_WAKE=1` 可启用：
+  通过 PowerShell `Invoke-CommandInDesktopPackage` 重新打开主窗口，属实验性功能。
+- `sftp_upload` 的本地路径在 Windows 上使用正斜杠形式（如 `C:/Users/name/file.txt`），
+  远端目录仍是 POSIX 形式。
+- 上传保护目录在 Windows 上额外拒绝 `~\AppData\Roaming\Termius`、`~\AppData\Local\Termius`
+  和 MSIX 包数据目录。
+
 将 [配置样例](codex-mcp.toml.example) 合并到 `~/.codex/config.toml`，把两处
-`/absolute/path/to/termius-mcp` 替换成实际目录，保留原有配置。客户端未加载时，重启或重新加载客户端。
+`/absolute/path/to/termius-mcp` 替换成实际目录，保留原有配置。Windows 上的等效配置使用
+`.venv\Scripts\python.exe` 与 `server_win.py`：
+
+```toml
+# [mcp_servers.termius]
+# command = "C:\\absolute\\path\\to\\termius-mcp\\.venv\\Scripts\\python.exe"
+# args = ["C:\\absolute\\path\\to\\termius-mcp\\server_win.py"]
+```
+
+客户端未加载时，重启或重新加载客户端。
 不要同时启用本项目与上游服务，两者共用锁目录和同一个 Termius 窗口。
 
 在 Codex 中通过 `/mcp` 查看状态，然后直接说“用 termius MCP 列出主机和终端会话”。

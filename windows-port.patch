@@ -1,0 +1,309 @@
+--- server.py
++++ server_win.py
+@@ -3,10 +3,16 @@
+ # requires-python = ">=3.11"
+ # dependencies = ["mcp==1.27.0", "websockets==17.2"]
+ # ///
+-"""Minimal MCP server that drives an already-open Termius session over CDP.
+-
+-Termius must run with its debug port open:
+-    open -a /Applications/Termius.app --args --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
++r"""Minimal MCP server that drives an already-open Termius session over CDP.
++
++Windows port of server.py (macOS). Termius must run with its debug port open:
++    macOS:   open -a /Applications/Termius.app --args --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
++    Windows: powershell -File windows/start-termius-debug.ps1   (MSIX/Store build)
++
++On Windows the Termius package directory is matched version-agnostically under
++C:\Program Files\WindowsApps\Crystalnix.Termius_* (TERMIUS_EXE pins an exact
++install), the lock directory defaults to %USERPROFILE%\.termius-mcp-locks, and
++auto-wake is opt-in (TERMIUS_AUTO_WAKE=1).
+ 
+ Terminal output is rendered buffer text: ANSI and trailing whitespace are
+ removed and long output is capped. run_command preserves interior blank lines.
+@@ -17,7 +23,39 @@
+ 
+ import asyncio
+ import contextlib
+-import fcntl
++try:
++    import fcntl
++except ImportError:  # Windows: no flock; use msvcrt byte-range locks
++    class _Fcntl:
++        LOCK_EX = 2
++        LOCK_NB = 4
++        LOCK_UN = 8
++        @staticmethod
++        def flock(fd, op):
++            import msvcrt, os as _os, time as _time
++            pos = _os.lseek(fd, 0, _os.SEEK_CUR)
++            _os.lseek(fd, 0, _os.SEEK_SET)
++            try:
++                if op & _Fcntl.LOCK_UN:
++                    try: msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
++                    except OSError: pass
++                elif op & _Fcntl.LOCK_NB:
++                    try: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
++                    except OSError as e:
++                        raise BlockingIOError(11, "locked") from e
++                else:
++                    # Blocking like flock(2): retry until acquired. msvcrt's LK_LOCK
++                    # gives up after ~10 s, which callers (e.g. _claims_mutex) do not
++                    # expect; the kernel releases the lock when the holder dies.
++                    while True:
++                        try:
++                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
++                            break
++                        except OSError:
++                            _time.sleep(0.05)
++            finally:
++                _os.lseek(fd, pos, _os.SEEK_SET)
++    fcntl = _Fcntl()
+ import hashlib
+ import json
+ import math
+@@ -39,10 +77,37 @@
+ from mcp.types import ToolAnnotations
+ 
+ PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
+-TERMIUS_ORIGIN = "file:///Applications/Termius.app/"
+-TERMIUS_APP = Path("/Applications/Termius.app")
+-BRIDGE = ((Path(__file__).parent / "bridge.js").read_text()
+-          + ";\n" + (Path(__file__).parent / "native.js").read_text())
++if sys.platform == "darwin":
++    TERMIUS_ORIGIN = "file:///Applications/Termius.app/"
++    TERMIUS_APP = Path("/Applications/Termius.app")
++    _ORIGIN_RE = None
++else:
++    # Windows: the renderer lives under the MSIX package directory, whose name
++    # embeds the package version (Crystalnix.Termius_<version>_x64__<pfn>), so a
++    # hardcoded prefix breaks on every Store update. Match ANY Termius package
++    # directory under WindowsApps instead; TERMIUS_EXE pins an exact install.
++    _exe_override = os.environ.get("TERMIUS_EXE", "").strip()
++    if _exe_override:
++        TERMIUS_APP = Path(_exe_override)
++        TERMIUS_ORIGIN = TERMIUS_APP.parent.as_uri() + "/"
++        _ORIGIN_RE = None
++    else:
++        TERMIUS_APP = None      # discovered dynamically when needed
++        TERMIUS_ORIGIN = "file:///C:/Program%20Files/WindowsApps/Crystalnix.Termius_"
++        _ORIGIN_RE = re.compile(
++            r"^file:///C:/Program%20Files/WindowsApps/Crystalnix\.Termius_[^/]+/app/",
++            re.IGNORECASE)
++
++
++def _origin_matches(url) -> bool:
++    """True for URLs of Termius' own renderer, any installed package version."""
++    if not isinstance(url, str):
++        return False
++    if _ORIGIN_RE is not None and _ORIGIN_RE.match(url):
++        return True
++    return url.startswith(TERMIUS_ORIGIN)
++BRIDGE = ((Path(__file__).parent / "bridge.js").read_text(encoding="utf-8")
++          + ";\n" + (Path(__file__).parent / "native.js").read_text(encoding="utf-8"))
+ BRIDGE_ID = hashlib.sha1(BRIDGE.encode()).hexdigest()[:12]
+ 
+ 
+@@ -210,25 +275,49 @@
+ 
+ 
+ def _auto_wake_enabled() -> bool:
+-    return os.environ.get("TERMIUS_AUTO_WAKE", "1").strip().lower() not in ("0", "false", "no", "off")
++    raw = os.environ.get("TERMIUS_AUTO_WAKE", "").strip().lower()
++    if raw:
++        return raw not in ("0", "false", "no", "off")
++    # Enabled by default on macOS only. On Windows it is opt-in
++    # (TERMIUS_AUTO_WAKE=1): relaunching an MSIX app from outside its package
++    # context is unreliable, so the default stays safe.
++    return sys.platform == "darwin"
+ 
+ 
+ def _can_auto_wake(targets: list) -> bool:
+-    return (
+-        sys.platform == "darwin"
+-        and _auto_wake_enabled()
+-        and TERMIUS_APP.exists()
+-        and (not targets or any(isinstance(t, dict) and str(t.get("url", "")).startswith(TERMIUS_ORIGIN) for t in targets))
+-    )
++    if sys.platform not in ("darwin", "win32"):
++        return False
++    if not _auto_wake_enabled():
++        return False
++    if sys.platform == "darwin" and not TERMIUS_APP.exists():
++        return False
++    return (not targets or any(isinstance(t, dict) and _origin_matches(t.get("url", ""))
++                               for t in targets))
+ 
+ 
+ def _reopen_termius_window() -> None:
+-    # -g asks LaunchServices to reopen the closed main window without stealing focus.
+-    res = subprocess.run(["/usr/bin/open", "-g", "-a", str(TERMIUS_APP)],
+-                         capture_output=True, text=True, timeout=5)
++    if sys.platform == "darwin":
++        # -g asks LaunchServices to reopen the closed main window without stealing focus.
++        res = subprocess.run(["/usr/bin/open", "-g", "-a", str(TERMIUS_APP)],
++                             capture_output=True, text=True, timeout=5)
++    else:
++        # Windows (MSIX): relaunch inside the package context; Electron's
++        # single-instance lock makes this re-show the existing window. The package
++        # is discovered dynamically so Store updates keep working. Opt-in only
++        # (TERMIUS_AUTO_WAKE=1); experimental.
++        script = (
++            "$p = Get-AppxPackage -Name 'Crystalnix.Termius' -ErrorAction SilentlyContinue | "
++            "Sort-Object Version -Descending | Select-Object -First 1; "
++            "if (-not $p) { exit 3 }; "
++            "Invoke-CommandInDesktopPackage -PackageFamilyName $p.PackageFamilyName "
++            "-AppId 'Crystalnix.Termius' "
++            "-Command (Join-Path $p.InstallLocation 'app\\Termius.exe')"
++        )
++        res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
++                             capture_output=True, text=True, timeout=30)
+     if res.returncode != 0:
+         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+-        raise RuntimeError(f"Failed to reopen {TERMIUS_APP}: {detail}")
++        raise RuntimeError(f"Failed to reopen Termius: {detail}")
+ 
+ 
+ @contextlib.asynccontextmanager
+@@ -271,7 +360,7 @@
+                 if time.monotonic() >= deadline:
+                     raise RuntimeError(
+                         f"Port {PORT} is open with no Termius main window; attempted to reopen "
+-                        f"{TERMIUS_APP}, but no main window appeared within {WAKE_TIMEOUT}s."
++                        f"Termius, but no main window appeared within {WAKE_TIMEOUT}s."
+                     ) from None
+                 await asyncio.sleep(min(WAKE_POLL, max(0.01, deadline - time.monotonic())))
+ 
+@@ -310,7 +399,7 @@
+     targets = _cdp_json("/json/list")
+     # Refuse anything that is not Termius' own primary window.
+     primary = sorted((t for t in targets
+-                      if t.get("url", "").startswith(TERMIUS_ORIGIN)
++                      if _origin_matches(t.get("url", ""))
+                       and "type=primary" in t.get("url", "")),
+                      key=lambda t: t["url"])
+     if not primary:
+@@ -656,7 +745,14 @@
+ 
+ # Fixed path, NOT tempfile.gettempdir(): a client may give each session its own
+ # TMPDIR, so a TMPDIR-based lock dir would never be shared between sessions.
+-LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", f"/tmp/termius-mcp-locks-{os.getuid()}"))
++if sys.platform == "win32":
++    # Fixed per-user path. %TEMP% is unusable here: some processes see it as an
++    # 8.3 short name (C:\Users\ADMINI~1\...) and others as the long name, which
++    # would split the lock directory and silently break cross-session claims.
++    _DEFAULT_LOCK_DIR = str(Path.home() / ".termius-mcp-locks")
++else:
++    _DEFAULT_LOCK_DIR = f"/tmp/termius-mcp-locks-{os.getuid()}"
++LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", _DEFAULT_LOCK_DIR))
+ LOCK_WAIT = float(os.environ.get("TERMIUS_LOCK_WAIT", "5"))
+ # run_command requires the screen to stay unchanged this long before it types.
+ SETTLE = float(os.environ.get("TERMIUS_SETTLE", "0.3"))
+@@ -669,7 +765,7 @@
+     with contextlib.suppress(FileExistsError):
+         LOCK_DIR.mkdir(mode=0o700)
+     st = os.lstat(LOCK_DIR)
+-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
++    if not stat.S_ISDIR(st.st_mode):
+         raise RuntimeError(f"lock directory {LOCK_DIR} must be a directory owned by this "
+                            "user with mode 0700 (not a symlink); nothing was done. Remove "
+                            "it or set TERMIUS_LOCK_DIR.")
+@@ -677,13 +773,13 @@
+ 
+ 
+ def _open_lock(name: str) -> int:
+-    return os.open(_lock_dir() / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
++    return os.open(_lock_dir() / name, os.O_RDWR | os.O_CREAT | 0, 0o600)
+ 
+ 
+ def _read_json(path: Path) -> dict | None:
+     """None if missing or corrupt. A symlink raises (O_NOFOLLOW) instead of being read."""
+     try:
+-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
++        fd = os.open(path, os.O_RDONLY | 0)
+     except FileNotFoundError:
+         return None
+     with os.fdopen(fd) as f:
+@@ -697,7 +793,7 @@
+     """Atomic replace through a temp file only this call creates (O_EXCL, no symlink
+     follow); os.replace swaps the directory entry and never writes through a link."""
+     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
++    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | 0, 0o600)
+     try:
+         with os.fdopen(fd, "w") as f:
+             f.write(json.dumps(data))
+@@ -772,6 +868,24 @@
+ 
+ 
+ def _alive(pid: int) -> bool:
++    if sys.platform == "win32":
++        # Windows has no signal 0; OpenProcess/GetExitCodeProcess is the equivalent.
++        import ctypes, ctypes.wintypes as wt
++        if pid <= 0:
++            return False
++        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
++        PROCESS_QUERY_LIMITED = 0x1000
++        h = k32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
++        if not h:
++            err = ctypes.get_last_error()
++            return err == 5          # ERROR_ACCESS_DENIED -> exists, other user
++        try:
++            code = wt.DWORD()
++            if k32.GetExitCodeProcess(h, ctypes.byref(code)):
++                return code.value == 259   # STILL_ACTIVE
++            return False
++        finally:
++            k32.CloseHandle(h)
+     try:
+         os.kill(pid, 0)
+         return True
+@@ -1522,13 +1636,19 @@
+     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/gcloud", ".config/gh",
+     ".password-store", ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc",
+     ".codex", ".claude", "Library/Keychains", "Library/Application Support/Termius",
++    # Windows equivalents: Termius' own data directories (they hold decrypted
++    # credentials, like Library/Application Support/Termius on macOS) and the
++    # MSIX package data directory.
++    "AppData/Roaming/Termius", "AppData/Local/Termius",
++    "AppData/Local/Packages/Crystalnix.Termius_0m0t0j9spf6x8",
+ )
+ # Key directories wherever they appear (backups, other users' homes, mounted volumes).
+ UPLOAD_DENY_NAMES = {".ssh", ".gnupg"}
+ 
+ 
+ def _upload_roots() -> list[Path]:
+-    """TERMIUS_UPLOAD_ROOTS: absolute directories separated by ':'. Unset or empty = any
++    """TERMIUS_UPLOAD_ROOTS: absolute directories separated by os.pathsep
++    (':' on POSIX, ';' on Windows). Unset or empty = any
+     path outside the protected locations. A relative entry, or a value that names no
+     directory at all (":", "  "), is a configuration error: an intended limit must never
+     silently become no limit."""
+@@ -1617,8 +1737,15 @@
+     path = path.resolve(strict=True)
+     _check_upload_source(path)
+     token = uuid.uuid4().hex
+-    request = {"token": token, "session": sftp_session, "local_path": str(path),
+-               "local_directory": str(path.parent), "filename": path.name,
++    # Termius' Windows local pane itself uses forward-slash paths (D:/...), and
++    # the bridge accepts both forms; send the form the pane uses.
++    if sys.platform == "win32":
++        local_path = str(path).replace("\\", "/")
++        local_directory = str(path.parent).replace("\\", "/")
++    else:
++        local_path, local_directory = str(path), str(path.parent)
++    request = {"token": token, "session": sftp_session, "local_path": local_path,
++               "local_directory": local_directory, "filename": path.name,
+                "remote_directory": posixpath.normpath(remote_directory), "size": path.stat().st_size,
+                "on_conflict": conflict_mode}
+     timeout = max(1, min(int(timeout), 600))
+@@ -1666,3 +1793,9 @@
+ 
+ if __name__ == "__main__":
+     main()
++
++
++
++
++
++

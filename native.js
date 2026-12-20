@@ -145,6 +145,12 @@
     if (!s.getState().terminal?.all?.[id]) throw new Error('terminal session not found');
   };
   const norm = s => String(s || '').replace(/\/+$/, '') || '/';
+  // Local (this-machine) paths may be POSIX (/users/x) or Windows (C:/x, C:\x,
+  // \\server\share\x). Remote paths are always POSIX. Termius' Windows local pane
+  // itself uses the forward-slash form (D:/...), which the server sends.
+  const isAbsLocal = p => typeof p === 'string' &&
+    (p.startsWith('/') || /^[A-Za-z]:[/\\]/.test(p) || p.startsWith('\\\\'));
+  const normLocal = s => String(s || '').replace(/\\/g, '/').replace(/\/+$/, '') || '/';
   // Connected panes only: a pane whose new host is still connecting holds the PREVIOUS
   // session, which must never be listed or uploaded to under the new host's name.
   const sessionEntries = (p, preCs) => {
@@ -399,8 +405,8 @@
     const {token, session, local_path, local_directory, filename, remote_directory, size, on_conflict = 'ask'} = request;
     if (!['ask', 'replace'].includes(on_conflict)) throw new Error(`on_conflict must be ask or replace, not ${JSON.stringify(on_conflict)}`);
     if (!token || jobs.has(token)) throw new Error('unique transfer token required');
-    if (!local_path?.startsWith('/') || !local_directory?.startsWith('/') || !remote_directory?.startsWith('/')
-        || !filename || filename.includes('/') || /[\x00-\x1f\x7f-\x9f]/.test(filename)
+    if (!isAbsLocal(local_path) || !isAbsLocal(local_directory) || !remote_directory?.startsWith('/')
+        || !filename || filename.includes('/') || filename.includes('\\') || /[\x00-\x1f\x7f-\x9f]/.test(filename)
         || !Number.isSafeInteger(size) || size < 0) throw new Error('invalid upload paths or file size');
     for (const j of jobs.values()) {
       if (!j.finalized && j.session === session && j.filename === filename
@@ -517,7 +523,7 @@
         if (existing.has(id) || stream.source?.[uploadTag] !== token || stream.destination?.sessionId !== session
             || stream.destination?.client !== destination.client
             || norm(stream.destinationPath || stream.destination?.path?.path) !== norm(remote_directory)
-            || norm(stream.sourcePath || stream.source?.path?.path) !== norm(local_directory)) continue;
+            || normLocal(stream.sourcePath || stream.source?.path?.path) !== normLocal(local_directory)) continue;
         const files = stream.data?.files;
         if (!Array.isArray(files) || files.length !== 1 || files[0].source?.origin?.filename !== filename
             || files[0].source?.origin?.attrs?.size !== size) continue;

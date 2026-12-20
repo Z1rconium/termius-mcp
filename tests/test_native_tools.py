@@ -1,3 +1,6 @@
+import os
+import sys
+
 import pytest
 import server
 from conftest import run
@@ -57,7 +60,9 @@ def test_upload_uses_size_path_and_returns_terminal_error(bridge, monkeypatch, t
     result = run(server.sftp_upload(str(f), "remote-a", "/upload", timeout=1))
     assert result["status"] == "failed"
     assert result["error"] == "disk full"
-    assert requests[0]["local_path"] == str(f)
+    # On Windows the server sends the forward-slash form the local pane uses.
+    expected = str(f).replace("\\", "/") if sys.platform == "win32" else str(f)
+    assert requests[0]["local_path"] == expected
     assert requests[0]["size"] == 3
     assert len(requests) == 1
 
@@ -76,6 +81,8 @@ def home(tmp_path, monkeypatch):
     h = tmp_path / "home"
     h.mkdir()
     monkeypatch.setenv("HOME", str(h))
+    # Windows: Path.home() reads USERPROFILE, not HOME.
+    monkeypatch.setenv("USERPROFILE", str(h))
     monkeypatch.delenv("TERMIUS_UPLOAD_ROOTS", raising=False)
     return h
 
@@ -110,6 +117,7 @@ def test_upload_refuses_credential_stores(home, uploads, rel):
     assert uploads == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation needs privileges on Windows")
 def test_upload_refuses_a_key_reached_through_a_symlinked_directory(home, uploads):
     _file(home / ".ssh" / "id_ed25519")
     (home / "innocent").symlink_to(home / ".ssh")
@@ -119,7 +127,8 @@ def test_upload_refuses_a_key_reached_through_a_symlinked_directory(home, upload
 
 
 def test_upload_roots_limit_sources(home, uploads, monkeypatch):
-    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", f"{home / 'uploads'}:{home / 'more'}")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS",
+                       os.pathsep.join([str(home / "uploads"), str(home / "more")]))
     ok = _file(home / "uploads" / "report.txt")
     other = _file(home / "docs" / "notes.txt")
     with pytest.raises(ValueError, match="outside TERMIUS_UPLOAD_ROOTS"):
@@ -151,7 +160,7 @@ def test_ordinary_file_uploads_without_roots(home, uploads):
     assert len(uploads) == 1
 
 
-@pytest.mark.parametrize("value", [":", " : ", "::", "   "])
+@pytest.mark.parametrize("value", [os.pathsep, f" {os.pathsep} ", os.pathsep * 2, "   "])
 def test_upload_roots_naming_no_directory_is_a_configuration_error(home, uploads, monkeypatch, value):
     """Regression: these parsed to an empty list, which meant 'no limit configured'."""
     monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", value)

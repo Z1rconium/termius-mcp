@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0.dev0 - 2026-12-20
+
+### Windows support fixes
+
+- `sftp_upload` supports Windows local paths: `native.js` validation accepts `C:/`,
+  `C:\` and UNC paths, and the server sends the forward-slash form.
+- On Windows, `TERMIUS_ORIGIN` now matches the package directory version-independently
+  (any `Crystalnix.Termius_*` directory under WindowsApps), so a Microsoft Store
+  update no longer breaks the check.
+- The Windows lock directory defaults to `%USERPROFILE%\.termius-mcp-locks` instead of
+  `%TEMP%`, which can contain 8.3 short names.
+- The upload refuse-list additionally covers the Windows Termius data directories
+  (`~\AppData\Roaming\Termius`, `~\AppData\Local\Termius` and the MSIX package data
+  directory).
+- The `fcntl` shim's blocking lock now keeps retrying; the 10-second cap of
+  `msvcrt LK_LOCK` no longer causes unexpected failures.
+- Fix a `TERMIUS_APP` NameError in `server_win.py` on macOS.
+- Optional auto-wake on Windows (`TERMIUS_AUTO_WAKE=1`, off by default; reopens the
+  main window through PowerShell `Invoke-CommandInDesktopPackage`, experimental).
+- Packaging now includes `server_win.py` and a `termius-mcp-win` entry point; the test
+  suite runs on Windows; CI gains a Windows job.
+
 ## Unreleased
 
 - Accept Termius 10.4.1 as well as 9.38.1. `TERMIUS_VERSION` names one exact build
