@@ -73,10 +73,10 @@ filtering does not redact secrets printed by a remote command in the terminal.
 ## Requirements
 
 - macOS, with **Termius 9.38.1 or 10.4.1** installed at `/Applications/Termius.app`.
-- Windows 10/11, with **Termius 10.4.1 (MSIX, Microsoft Store)**, driven through
-  `server_win.py`. On Windows, Termius must be started with the bundled
-  `windows/start-termius-debug.ps1` script, which uses `Invoke-CommandInDesktopPackage`
-  to launch Termius inside its MSIX package context with
+- Windows 10/11, with **Termius 10.4.1 (MSIX, Microsoft Store)**. On Windows,
+  Termius must be started with the bundled `windows/start-termius-debug.ps1`
+  script, which uses `Invoke-CommandInDesktopPackage` to launch Termius inside
+  its MSIX package context with
   `--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222`.
 - Python 3.11 or newer; Python 3.12 was used for validation.
 - Saved Termius hosts and access already configured by you.
@@ -113,13 +113,15 @@ configurations below. If you use a `git+https://` source pinned to a reviewed
 commit, point `--constraints` to the lock file from that same checkout; `uvx` does
 not discover `requirements.lock` automatically.
 
-On Windows, run the server with `python server_win.py` instead of `server.py`, or
-install the package and use the `termius-mcp-win` command (macOS keeps `termius-mcp`
-/ `server.py`). Set `TERMIUS_EXE` to override the Termius.exe path; by default the
-server matches any `Crystalnix.Termius_*` package directory under WindowsApps, so a
-Microsoft Store update no longer requires a configuration change. The lock directory
-defaults to `%USERPROFILE%\.termius-mcp-locks` on Windows (override with
-`TERMIUS_LOCK_DIR`).
+One entry point on every OS: `server.py` (and the installed `termius-mcp`
+command) switches its behaviour on the operating system automatically — no
+per-OS configuration is needed. `server_win.py` and the `termius-mcp-win`
+command remain as compatibility aliases of the same unified server, so existing
+Windows configurations keep working unchanged. On Windows, set `TERMIUS_EXE` to
+override the Termius.exe path; by default the server matches any
+`Crystalnix.Termius_*` package directory under WindowsApps, so a Microsoft Store
+update no longer requires a configuration change. The lock directory defaults to
+`%USERPROFILE%\.termius-mcp-locks` on Windows (override with `TERMIUS_LOCK_DIR`).
 
 ### Enable Termius access when needed
 
@@ -179,13 +181,14 @@ Replace both `/absolute/path/to/termius-mcp` placeholders with the absolute path
 to your checkout. Preserve unrelated configuration and do not enable this adapter
 and the upstream server together; they share a lock directory and the same Termius window.
 
-On Windows, the equivalent configuration uses `.venv\Scripts\python.exe` and
-`server_win.py`:
+On Windows, the equivalent configuration uses `.venv\Scripts\python.exe` with the
+same `server.py` (the server detects the OS itself; the old `server_win.py` path
+still works as an alias):
 
 ```toml
 # [mcp_servers.termius]
 # command = "C:\\absolute\\path\\to\\termius-mcp\\.venv\\Scripts\\python.exe"
-# args = ["C:\\absolute\\path\\to\\termius-mcp\\server_win.py"]
+# args = ["C:\\absolute\\path\\to\\termius-mcp\\server.py"]
 ```
 
 Restart or reload your client if it has not loaded the new server. In Codex,

@@ -139,7 +139,7 @@ def test_host_list_budget_suggests_a_query():
 
 def _import_with(env):
     import os, subprocess, sys
-    mod = "server_win" if sys.platform == "win32" else "server"
+    mod = "server"
     full = {k: v for k, v in os.environ.items() if not k.startswith("TERMIUS_MAX_")}
     full.update(env)
     return subprocess.run([sys.executable, "-W", "ignore", "-c",

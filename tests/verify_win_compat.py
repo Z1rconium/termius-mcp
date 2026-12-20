@@ -1,14 +1,14 @@
-import os, sys, subprocess, time, json, importlib.util, ctypes, ctypes.wintypes as wt
+import os, re, sys, subprocess, time, json, importlib.util, ctypes, ctypes.wintypes as wt
 
-SRC = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SRC = r'D:\Backup\Documents\coding\termius-mcp\server.py'
 
-print('=== 1. py_compile server_win.py ===')
+print('=== 1. py_compile server.py ===')
 import py_compile
 py_compile.compile(SRC, doraise=True)
 print('py_compile OK')
 
 print()
-print('=== 2. import server_win with mcp/websockets stubbed ===')
+print('=== 2. import server (unified) with mcp/websockets stubbed ===')
 # Stub heavy deps so we can import the module and exercise its Windows-specific parts.
 import types
 for name in ('websockets', 'mcp', 'mcp.server', 'mcp.server.fastmcp', 'mcp.types'):
@@ -27,7 +27,7 @@ sys.modules['mcp.types'].ToolAnnotations = _FakeAnn
 sys.modules['websockets'].connect = lambda *a, **k: None
 sys.modules['websockets'].ConnectionClosed = Exception
 
-spec = importlib.util.spec_from_file_location('server_win', SRC)
+spec = importlib.util.spec_from_file_location('server', SRC)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 print('import OK; fcntl shim in use:', type(mod.fcntl).__name__)
@@ -36,7 +36,15 @@ print()
 print('=== 3. TERMIUS_ORIGIN / TERMIUS_APP on this machine ===')
 print('TERMIUS_ORIGIN =', mod.TERMIUS_ORIGIN)
 print('TERMIUS_APP    =', mod.TERMIUS_APP)
-print('TERMIUS_APP.exists() =', mod.TERMIUS_APP.exists())
+if mod.TERMIUS_APP is None:
+    # Windows without TERMIUS_EXE: the package directory is matched
+    # version-agnostically at runtime, so there is no fixed app path.
+    import glob
+    pkgs = glob.glob(r'C:\Program Files\WindowsApps\Crystalnix.Termius_*')
+    print('TERMIUS_APP    = None (dynamic); installed packages:', len(pkgs))
+    print('newest package  =', sorted(pkgs)[-1] if pkgs else '(none found)')
+else:
+    print('TERMIUS_APP.exists() =', mod.TERMIUS_APP.exists())
 
 print()
 print('=== 4. LOCK_DIR ===')
@@ -75,10 +83,13 @@ os.close(fd); os.close(fd2)
 
 print()
 print('=== 7. fcntl shim: cross-process contention ===')
-child_code = '''
+# The blocking shim lock retries until it acquires (no 10 s LK_LOCK cap), so the
+# parent must release while the child waits: hold for 3 s, then let go.
+child_code = r'''
 import importlib.util, sys, time, types
 for name in ("websockets","mcp","mcp.server","mcp.server.fastmcp","mcp.types"):
     sys.modules.setdefault(name, types.ModuleType(name))
+
 class F:
     def __init__(self,*a,**k): pass
     def tool(self,*a,**k):
@@ -89,7 +100,7 @@ sys.modules["mcp.server.fastmcp"].FastMCP = F
 sys.modules["mcp.types"].ToolAnnotations = lambda **k: None
 sys.modules["websockets"].connect = lambda *a,**k: None
 sys.modules["websockets"].ConnectionClosed = Exception
-spec = importlib.util.spec_from_file_location("server_win", r"D:\\Backup\\Documents\\coding\\termius-mcp\\server_win.py")
+spec = importlib.util.spec_from_file_location("server", r"D:\Backup\Documents\coding\termius-mcp\server.py")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 fd = m._open_lock("verify.lock")
 t0 = time.time()
@@ -98,22 +109,25 @@ try:
     print("child acquired immediately (BUG: parent holds it)", flush=True)
 except BlockingIOError:
     print("child refused while parent holds lock: OK (%.2fs)" % (time.time()-t0), flush=True)
-# now test blocking LOCK_EX while parent holds: measure how long until it gives up
 t0 = time.time()
-try:
-    m.fcntl.flock(fd, m.fcntl.LOCK_EX)
-    print("child blocking acquire succeeded after %.2fs" % (time.time()-t0), flush=True)
-except BlockingIOError:
-    print("child blocking acquire FAILED after %.2fs (LK_LOCK retry cap)" % (time.time()-t0), flush=True)
+m.fcntl.flock(fd, m.fcntl.LOCK_EX)   # blocking: waits for the parent to release
+print("child blocking acquire succeeded after %.2fs" % (time.time()-t0), flush=True)
+m.fcntl.flock(fd, m.fcntl.LOCK_UN)
 '''
 fd = mod._open_lock('verify.lock')
 mod.fcntl.flock(fd, mod.fcntl.LOCK_EX | mod.fcntl.LOCK_NB)
 print('parent holds verify.lock; spawning child...')
-r = subprocess.run([sys.executable, '-c', child_code], capture_output=True, text=True, timeout=60)
-print(r.stdout.strip())
-if r.stderr.strip(): print('child stderr:', r.stderr.strip()[:500])
+proc = subprocess.Popen([sys.executable, '-c', child_code], stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True)
+time.sleep(3)                      # hold the lock for 3 s, then release
 mod.fcntl.flock(fd, mod.fcntl.LOCK_UN)
 os.close(fd)
+out, _ = proc.communicate(timeout=60)
+print(out.strip())
+m = re.search(r'blocking acquire succeeded after ([0-9.]+)s', out)
+ok = (m and 2.0 <= float(m.group(1)) <= 5.0
+      and 'refused while parent holds lock: OK' in out and 'BUG' not in out)
+print('PASS' if ok else 'CHECK OUTPUT ABOVE')
 
 print()
 print('=== 8. _read_json / _write_json roundtrip ===')

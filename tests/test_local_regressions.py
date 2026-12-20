@@ -224,7 +224,7 @@ def test_unlocated_anchor_after_resize_is_reported(bridge, term, monkeypatch):
 def _advertised_tools(keychain_env):
     import json, os, subprocess, sys
     from pathlib import Path
-    mod = "server_win" if sys.platform == "win32" else "server"
+    mod = "server"
     env = {k: v for k, v in os.environ.items() if k != "TERMIUS_ENABLE_KEYCHAIN"}
     if keychain_env is not None:
         env["TERMIUS_ENABLE_KEYCHAIN"] = keychain_env

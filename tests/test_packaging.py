@@ -35,6 +35,15 @@ def test_console_entry_point_targets_main():
     assert callable(server.main)
 
 
+def test_server_win_is_a_full_alias_of_the_unified_server():
+    """The legacy Windows entry resolves to the very same module object, so old
+    configurations run the unified cross-platform server, private helpers and
+    monkeypatching included."""
+    import server_win
+    assert server_win is server
+    assert server_win.main is server.main
+
+
 def test_runtime_pins_agree_across_pyproject_script_header_and_lock():
     declared = _pins(PYPROJECT["project"]["dependencies"])
     for fname in ("server.py", "server_win.py"):
@@ -57,12 +66,15 @@ def test_default_tool_set_matches_the_codex_example():
 
 
 def test_smoke_script_accepts_the_checkout_server():
-    target = ROOT / ("server_win.py" if sys.platform == "win32" else "server.py")
-    res = subprocess.run([sys.executable, str(ROOT / "tests" / "smoke_mcp_stdio.py"),
-                          sys.executable, "-W", "ignore", str(target)],
-                         capture_output=True, text=True, timeout=60)
-    assert res.returncode == 0, res.stderr[-2000:]
-    assert "default_set=ok" in res.stdout
+    # Both entry files must start: server.py (the unified server) and the
+    # server_win.py compatibility alias that existing configurations run.
+    for fname in ("server.py", "server_win.py"):
+        target = ROOT / fname
+        res = subprocess.run([sys.executable, str(ROOT / "tests" / "smoke_mcp_stdio.py"),
+                              sys.executable, "-W", "ignore", str(target)],
+                             capture_output=True, text=True, timeout=60)
+        assert res.returncode == 0, res.stderr[-2000:]
+        assert "default_set=ok" in res.stdout, fname
 
 
 def test_server_instructions_carry_the_cross_tool_rules():

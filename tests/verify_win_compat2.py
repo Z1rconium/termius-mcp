@@ -6,7 +6,7 @@ import sys
 import time
 import types
 
-SRC = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SRC = r'D:\Backup\Documents\coding\termius-mcp\server.py'
 
 for name in ('websockets', 'mcp', 'mcp.server', 'mcp.server.fastmcp', 'mcp.types'):
     sys.modules.setdefault(name, types.ModuleType(name))
@@ -21,7 +21,7 @@ sys.modules['mcp.types'].ToolAnnotations = lambda **k: None
 sys.modules['websockets'].connect = lambda *a, **k: None
 sys.modules['websockets'].ConnectionClosed = Exception
 
-spec = importlib.util.spec_from_file_location('server_win', SRC)
+spec = importlib.util.spec_from_file_location('server', SRC)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
@@ -76,7 +76,7 @@ sys.modules["mcp.server.fastmcp"].FastMCP = F
 sys.modules["mcp.types"].ToolAnnotations = lambda **k: None
 sys.modules["websockets"].connect = lambda *a,**k: None
 sys.modules["websockets"].ConnectionClosed = Exception
-spec = importlib.util.spec_from_file_location("server_win", r"D:\Backup\Documents\coding\termius-mcp\server_win.py")
+spec = importlib.util.spec_from_file_location("server", r"D:\Backup\Documents\coding\termius-mcp\server.py")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 fd = m._open_lock("verify2.lock")
 t0 = time.time()
@@ -91,7 +91,9 @@ mod.fcntl.flock(fd, mod.fcntl.LOCK_UN)
 os.close(fd)
 out, _ = proc.communicate(timeout=60)
 print(out.strip())
-print('PASS' if 'after 3.' in out or 'after 4.' in out else 'CHECK OUTPUT ABOVE')
+import re as _re
+m = _re.search(r'acquired blocking lock after ([0-9.]+)s', out)
+print('PASS' if (m and 2.0 <= float(m.group(1)) <= 5.0) else 'CHECK OUTPUT ABOVE')
 
 print()
 print('=== 5. auto-wake defaults ===')

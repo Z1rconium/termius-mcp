@@ -42,7 +42,7 @@ Computer Use 适合导航界面、选择面板和处理弹窗。终端操作还�
 ## 安装与使用
 
 需要安装在 `/Applications/Termius.app` 的 Termius 9.38.1 或 10.4.1（macOS），
-或 Windows 10/11 上的 Termius 10.4.1（MSIX，Microsoft Store，通过 `server_win.py` 驱动），
+或 Windows 10/11 上的 Termius 10.4.1（MSIX，Microsoft Store），
 以及 Python 3.11 以上版本。验证环境使用 Python 3.12。Node.js 仅用于开发测试，运行 MCP 不需要它。
 Windows 上必须用附带的 `windows/start-termius-debug.ps1` 脚本启动 Termius：该脚本通过
 `Invoke-CommandInDesktopPackage` 在 MSIX 包上下文中以
@@ -66,10 +66,7 @@ uvx --from /absolute/path/to/termius-mcp --constraints /absolute/path/to/termius
 `.venv/bin/python …/server.py`。若使用固定到已审查提交的 `git+https://` 来源，`--constraints` 也必须指向
 该检出版本对应的锁文件；`uvx` 不会自动发现 `requirements.lock`。
 
-Windows 上改用 `python server_win.py` 运行，或安装软件包后使用 `termius-mcp-win` 命令
-（macOS 仍为 `termius-mcp` / `server.py`）。可用环境变量 `TERMIUS_EXE` 覆盖 Termius.exe 路径；
-默认会自动匹配 WindowsApps 下任意版本的 `Crystalnix.Termius_*` 包目录，商店更新后无需修改配置。
-Windows 上锁目录默认为 `%USERPROFILE%\.termius-mcp-locks`（可用 `TERMIUS_LOCK_DIR` 覆盖）。
+各系统统一使用同一个入口：`server.py`（以及安装后的 `termius-mcp` 命令）会根据操作系统自动切换行为，无需按系统分别配置。`server_win.py` 与 `termius-mcp-win` 命令作为同一统一服务的兼容别名保留，现有 Windows 配置无需修改即可继续工作。可用环境变量 `TERMIUS_EXE` 覆盖 Termius.exe 路径；默认会自动匹配 WindowsApps 下任意版本的 `Crystalnix.Termius_*` 包目录，商店更新后无需修改配置。Windows 上锁目录默认为 `%USERPROFILE%\.termius-mcp-locks`（可用 `TERMIUS_LOCK_DIR` 覆盖）。
 
 先保存工作并退出 Termius，再按需开启本机调试接口。重启会断开现有终端连接。
 
@@ -103,12 +100,13 @@ Windows 上的差异与限制：
 
 将 [配置样例](codex-mcp.toml.example) 合并到 `~/.codex/config.toml`，把两处
 `/absolute/path/to/termius-mcp` 替换成实际目录，保留原有配置。Windows 上的等效配置使用
-`.venv\Scripts\python.exe` 与 `server_win.py`：
+`.venv\Scripts\python.exe` 与同一个 `server.py`（服务会自动识别操作系统；旧的
+`server_win.py` 路径作为别名仍然可用）：
 
 ```toml
 # [mcp_servers.termius]
 # command = "C:\\absolute\\path\\to\\termius-mcp\\.venv\\Scripts\\python.exe"
-# args = ["C:\\absolute\\path\\to\\termius-mcp\\server_win.py"]
+# args = ["C:\\absolute\\path\\to\\termius-mcp\\server.py"]
 ```
 
 客户端未加载时，重启或重新加载客户端。

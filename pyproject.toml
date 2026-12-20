@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "termius-mcp"
 version = "0.5.0.dev0"
-description = "MCP server for an already-open macOS Termius 9.38.1 or 10.4.1, over its local debugging port"
+description = "MCP server for an already-open Termius on macOS or Windows, over its local debugging port"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -18,13 +18,16 @@ classifiers = ["Operating System :: MacOS", "Operating System :: Microsoft :: Wi
 Repository = "https://github.com/dk23lhl/termius-mcp"
 
 [project.scripts]
+# One unified entry point: server.py switches on sys.platform automatically.
+# termius-mcp-win is kept as a legacy alias (server_win.py shim) so existing
+# configurations keep working.
 termius-mcp = "termius_mcp.server:main"
 termius-mcp-win = "termius_mcp.server_win:main"
 
 # The checkout stays flat (server.py / server_win.py next to the two renderer
 # scripts they read, as existing client configurations expect); the wheel places
 # the same files in a termius_mcp package. Each server finds the scripts next to
-# itself in both layouts.
+# itself in both layouts. server_win.py is a thin alias of server.py.
 [tool.hatch.build.targets.wheel]
 bypass-selection = true
 

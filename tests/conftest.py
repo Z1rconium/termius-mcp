@@ -9,12 +9,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-if sys.platform == "win32":
-    # The Windows port lives in server_win.py. Alias it before any test module's
-    # plain `import server` runs (pytest imports conftest first), so the whole
-    # suite exercises the Windows port on Windows and server.py elsewhere.
-    import server_win
-    sys.modules["server"] = server_win
+# server.py is the single unified cross-platform implementation; server_win.py
+# is only a compatibility alias of it, so the whole suite imports server here.
 import server  # noqa: E402
 
 

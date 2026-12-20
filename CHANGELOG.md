@@ -24,6 +24,14 @@
 
 ## Unreleased
 
+- Unified cross-platform entry point: `server.py` is now the single server for
+  macOS and Windows, switching renderer origin, lock directory, auto-wake,
+  process liveness and upload path handling on `sys.platform` automatically, so
+  `termius-mcp` / `python server.py` is the correct command on every OS.
+  `server_win.py` and the `termius-mcp-win` command remain as compatibility
+  aliases of the same module; existing Windows configurations keep working.
+  The POSIX lock-directory hardening (owner/mode check, `O_NOFOLLOW`) is kept
+  and applies only where the OS supports it.
 - Accept Termius 10.4.1 as well as 9.38.1. `TERMIUS_VERSION` names one exact build
   instead, for an operator's own compatibility review.
 - Recognise the SFTP view of Termius 10.4.1: it no longer has the 9.38.1

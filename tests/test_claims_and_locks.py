@@ -14,9 +14,9 @@ from conftest import foreign_claim, run
 TAB = "aaaa1111-0000-0000-0000-000000000001"
 S = {"id": TAB, "name": "Local Terminal"}
 
-# The module under test: server_win.py on Windows, server.py elsewhere (conftest
-# aliases it, but child processes import it by name).
-MOD = "server_win" if sys.platform == "win32" else "server"
+# The module under test: the unified cross-platform server.py (server_win.py
+# is only an alias of it). Child processes import it by name.
+MOD = "server"
 ROOT = os.path.dirname(os.path.abspath(server.__file__))
 
 # Permission-bit and symlink semantics are POSIX-only; the Windows port
