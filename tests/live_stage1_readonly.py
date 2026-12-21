@@ -1,11 +1,12 @@
 """Live test stage 1: read-only tools against the real Windows Termius on :9222."""
 import asyncio
 import sys
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
 
 async def main():
     params = StdioServerParameters(command=sys.executable, args=[SERVER])

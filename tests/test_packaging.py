@@ -60,6 +60,22 @@ def test_dev_lock_adds_test_tools_on_top_of_the_runtime_lock():
     assert "pytest" in _pins(lines)
 
 
+def test_hashed_runtime_lock_matches_runtime_lock_and_carries_sha256_hashes():
+    def norm(pins):
+        return {re.sub(r"[-_.]+", "-", k).lower(): v for k, v in pins.items()}
+
+    hashed_text = (ROOT / "requirements-hashed.lock").read_text(encoding="utf-8")
+    runtime = norm(_pins((ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines()))
+    hashed = norm(_pins(hashed_text.splitlines()))
+    assert all(hashed.get(name) == version for name, version in runtime.items())
+    blocks = re.split(r"(?m)^(?=[A-Za-z0-9_.-]+==)", hashed_text)
+    pkg_blocks = [b for b in blocks if re.match(r"^[A-Za-z0-9_.-]+==", b)]
+    assert len(pkg_blocks) >= len(runtime)
+    for b in pkg_blocks:
+        name = b.split("==", 1)[0]
+        assert "--hash=sha256:" in b, f"missing sha256 hash for {name}"
+
+
 def test_default_tool_set_matches_the_codex_example():
     example = tomllib.loads((ROOT / "codex-mcp.toml.example").read_text(encoding="utf-8"))
     assert set(example["mcp_servers"]["termius"]["enabled_tools"]) == DEFAULT_TOOLS

@@ -1,12 +1,15 @@
-"""Live test stage 3: connect HHost.JP, then exercise input tools on the real session."""
+"""Live test stage 3: connect TERMIUS_LIVE_HOST, then exercise input tools on the real session."""
 import asyncio
 import json
+import os
 import sys
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
+HOST = os.environ.get("TERMIUS_LIVE_HOST", "example-host")
 
 async def main():
     params = StdioServerParameters(command=sys.executable, args=[SERVER])
@@ -22,8 +25,8 @@ async def main():
                 print()
                 return r, text
 
-            # 1. real connect (user authorized HHost.JP)
-            r, text = await call('connect_host', {'host': 'HHost.JP', 'wait': 45})
+            # 1. real connect (user authorized host via TERMIUS_LIVE_HOST)
+            r, text = await call('connect_host', {'host': HOST, 'wait': 45})
 
             # 2. find the new session
             r, text = await call('list_terminal_sessions', {})

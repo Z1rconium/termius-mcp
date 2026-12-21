@@ -5,8 +5,9 @@ import subprocess
 import sys
 import time
 import types
+from pathlib import Path
 
-SRC = r'D:\Backup\Documents\coding\termius-mcp\server.py'
+SRC = str(Path(__file__).resolve().parent.parent / "server.py")
 
 for name in ('websockets', 'mcp', 'mcp.server', 'mcp.server.fastmcp', 'mcp.types'):
     sys.modules.setdefault(name, types.ModuleType(name))
@@ -46,6 +47,7 @@ print('under home:', str(mod.LOCK_DIR).lower().startswith(str(mod.Path.home()).l
 print()
 print('=== 3. upload deny list covers Windows Termius data dirs ===')
 home = mod.Path.home()
+os.environ['TERMIUS_UPLOAD_ANYWHERE'] = '1'
 for rel in ['AppData/Roaming/Termius/x.db', 'AppData/Local/Termius/y.db',
             'AppData/Local/Packages/Crystalnix.Termius_0m0t0j9spf6x8/LocalCache/z.db',
             'Documents/note.txt']:
@@ -55,6 +57,7 @@ for rel in ['AppData/Roaming/Termius/x.db', 'AppData/Local/Termius/y.db',
         print('ALLOWED :', rel)
     except ValueError:
         print('REFUSED :', rel)
+del os.environ['TERMIUS_UPLOAD_ANYWHERE']
 
 print()
 print('=== 4. blocking shim lock: retries until released (no 10s cap) ===')
@@ -76,7 +79,7 @@ sys.modules["mcp.server.fastmcp"].FastMCP = F
 sys.modules["mcp.types"].ToolAnnotations = lambda **k: None
 sys.modules["websockets"].connect = lambda *a,**k: None
 sys.modules["websockets"].ConnectionClosed = Exception
-spec = importlib.util.spec_from_file_location("server", r"D:\Backup\Documents\coding\termius-mcp\server.py")
+spec = importlib.util.spec_from_file_location("server", r"%SRC%")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 fd = m._open_lock("verify2.lock")
 t0 = time.time()
@@ -84,7 +87,7 @@ m.fcntl.flock(fd, m.fcntl.LOCK_EX)   # blocking: must wait for parent to release
 print("child acquired blocking lock after %.1fs" % (time.time() - t0), flush=True)
 m.fcntl.flock(fd, m.fcntl.LOCK_UN)
 '''
-proc = subprocess.Popen([sys.executable, '-c', child], stdout=subprocess.PIPE,
+proc = subprocess.Popen([sys.executable, '-c', child.replace('%SRC%', SRC)], stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True)
 time.sleep(3)                      # hold the lock for 3 s
 mod.fcntl.flock(fd, mod.fcntl.LOCK_UN)

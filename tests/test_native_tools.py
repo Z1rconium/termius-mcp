@@ -14,6 +14,9 @@ def test_switch_verifies_active_session(bridge, term, monkeypatch):
             return {"requested": True}
         return await original(fn, *args)
     monkeypatch.setattr(bridge, "call", call)
+    with pytest.raises(RuntimeError, match="not claimed"):
+        run(server.switch_terminal(term.id))
+    run(server.claim_terminal(term.id))
     assert "active" in run(server.switch_terminal(term.id))
 
 
@@ -49,6 +52,7 @@ def test_upload_rejects_non_file_and_relative_destination(bridge, tmp_path):
 
 def test_upload_uses_size_path_and_returns_terminal_error(bridge, monkeypatch, tmp_path):
     f = tmp_path / "sample.txt"; f.write_text("abc")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", str(tmp_path))
     requests = []
     async def call(fn, *args):
         if fn == "startUpload":
@@ -69,6 +73,7 @@ def test_upload_uses_size_path_and_returns_terminal_error(bridge, monkeypatch, t
 
 def test_sftp_multiple_windows_refused_before_upload(bridge, monkeypatch, tmp_path):
     f = tmp_path / "a.txt"; f.write_text("a")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", str(tmp_path))
     bridge.windows = 2
     with pytest.raises(RuntimeError, match="windows"):
         run(server.sftp_upload(str(f), "remote", "/upload"))
@@ -154,8 +159,12 @@ def test_relative_upload_root_is_a_configuration_error(home, uploads, monkeypatc
     assert uploads == []
 
 
-def test_ordinary_file_uploads_without_roots(home, uploads):
+def test_ordinary_file_refused_without_roots_and_allowed_with_opt_in(home, uploads, monkeypatch):
     f = _file(home / "projects" / "build.tar", "data")
+    with pytest.raises(ValueError, match="TERMIUS_UPLOAD_ROOTS is not configured"):
+        run(server.sftp_upload(str(f), "remote", "/upload"))
+    assert uploads == []
+    monkeypatch.setenv("TERMIUS_UPLOAD_ANYWHERE", "1")
     assert run(server.sftp_upload(str(f), "remote", "/upload"))["status"] == "completed"
     assert len(uploads) == 1
 
@@ -170,9 +179,13 @@ def test_upload_roots_naming_no_directory_is_a_configuration_error(home, uploads
     assert uploads == []
 
 
-def test_empty_upload_roots_means_unset(home, uploads, monkeypatch):
+def test_empty_upload_roots_means_unset_and_refuses_by_default(home, uploads, monkeypatch):
     monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", "")
     f = _file(home / "docs" / "notes.txt")
+    with pytest.raises(ValueError, match="TERMIUS_UPLOAD_ROOTS is not configured"):
+        run(server.sftp_upload(str(f), "remote", "/upload"))
+    assert uploads == []
+    monkeypatch.setenv("TERMIUS_UPLOAD_ANYWHERE", "1")
     assert run(server.sftp_upload(str(f), "remote", "/upload"))["status"] == "completed"
 
 
@@ -298,6 +311,7 @@ def test_list_sftp_sessions_without_a_view_points_to_open_sftp(bridge, monkeypat
 
 def test_sftp_upload_on_conflict_validation_and_env(home, uploads, monkeypatch):
     f = _file(home / "docs" / "notes.txt")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", str(home / "docs"))
     with pytest.raises(ValueError, match="on_conflict"):
         run(server.sftp_upload(str(f), "remote", "/upload", on_conflict="skip"))
     monkeypatch.setenv("TERMIUS_SFTP_OVERWRITE", "invalid")
@@ -317,6 +331,7 @@ def test_sftp_upload_on_conflict_validation_and_env(home, uploads, monkeypatch):
 def test_sftp_upload_pauses_immediately_on_awaiting_confirmation(bridge, monkeypatch, tmp_path):
     f = tmp_path / "sample.txt"
     f.write_text("abc")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", str(tmp_path))
     calls = []
 
     async def call(fn, *args):
@@ -337,6 +352,7 @@ def test_sftp_upload_pauses_immediately_on_awaiting_confirmation(bridge, monkeyp
 def test_sftp_upload_stops_waiting_when_native_overwrite_dialog_appears(bridge, monkeypatch, tmp_path):
     f = tmp_path / "sample.txt"
     f.write_text("abc")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", str(tmp_path))
     bridge.supports_wait = True
     calls = []
 

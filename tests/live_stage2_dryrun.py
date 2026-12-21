@@ -1,5 +1,6 @@
 """Live test stage 2: dry-run tools + sftp_upload blocker confirmation."""
 import asyncio
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -7,7 +8,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
+HOST = os.environ.get("TERMIUS_LIVE_HOST", "example-host")
 
 async def main():
     # a real, neutral local file for the upload test
@@ -29,9 +31,9 @@ async def main():
                 return r
 
             # dry-run connect planning (no connection is made)
-            await call('connect_host', {'host': 'Wawo.HK', 'dry_run': True})
+            await call('connect_host', {'host': HOST, 'dry_run': True})
             # dry-run sftp planning
-            await call('open_sftp', {'host': 'Wawo.HK', 'dry_run': True})
+            await call('open_sftp', {'host': HOST, 'dry_run': True})
             # claim on a nonexistent tab: exercises the claim/lock path safely
             await call('claim_terminal', {'session_id': 'no-such-tab'})
             # sftp_upload: server-side checks pass, bridge should reject the

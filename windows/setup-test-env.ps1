@@ -71,7 +71,7 @@ try {
         if (-not $portOpen) {
             throw "Termius debug port 9222 is not open. Start Termius first with: windows\start-termius-debug.ps1"
         }
-        Write-Host 'Running live functional test (requires saved host HHost.JP; edit tests\live_full_retest.py to change it) ...'
+        Write-Host 'Running live functional test (set $env:TERMIUS_LIVE_HOST to one of your saved hosts) ...'
         & $venvPy tests\live_full_retest.py
         if ($LASTEXITCODE -ne 0) { throw "live test failed (exit $LASTEXITCODE)." }
     }

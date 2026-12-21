@@ -1,6 +1,7 @@
 import os, re, sys, subprocess, time, json, importlib.util, ctypes, ctypes.wintypes as wt
+from pathlib import Path
 
-SRC = r'D:\Backup\Documents\coding\termius-mcp\server.py'
+SRC = str(Path(__file__).resolve().parent.parent / "server.py")
 
 print('=== 1. py_compile server.py ===')
 import py_compile
@@ -100,7 +101,7 @@ sys.modules["mcp.server.fastmcp"].FastMCP = F
 sys.modules["mcp.types"].ToolAnnotations = lambda **k: None
 sys.modules["websockets"].connect = lambda *a,**k: None
 sys.modules["websockets"].ConnectionClosed = Exception
-spec = importlib.util.spec_from_file_location("server", r"D:\Backup\Documents\coding\termius-mcp\server.py")
+spec = importlib.util.spec_from_file_location("server", r"%SRC%")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 fd = m._open_lock("verify.lock")
 t0 = time.time()
@@ -117,7 +118,7 @@ m.fcntl.flock(fd, m.fcntl.LOCK_UN)
 fd = mod._open_lock('verify.lock')
 mod.fcntl.flock(fd, mod.fcntl.LOCK_EX | mod.fcntl.LOCK_NB)
 print('parent holds verify.lock; spawning child...')
-proc = subprocess.Popen([sys.executable, '-c', child_code], stdout=subprocess.PIPE,
+proc = subprocess.Popen([sys.executable, '-c', child_code.replace('%SRC%', SRC)], stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True)
 time.sleep(3)                      # hold the lock for 3 s, then release
 mod.fcntl.flock(fd, mod.fcntl.LOCK_UN)
@@ -138,7 +139,7 @@ p.unlink()
 
 print()
 print('=== 9. _upload_roots pathsep behavior ===')
-os.environ['TERMIUS_UPLOAD_ROOTS'] = r'C:\Users\Administrator\Uploads;D:\data'
+os.environ['TERMIUS_UPLOAD_ROOTS'] = os.pathsep.join([str(mod.Path.home() / 'Uploads'), str(mod.Path.home() / 'data')])
 try:
     print('roots:', mod._upload_roots())
 except Exception as e:
@@ -148,10 +149,12 @@ del os.environ['TERMIUS_UPLOAD_ROOTS']
 print()
 print('=== 10. _check_upload_source on Windows paths ===')
 home = mod.Path.home()
+os.environ['TERMIUS_UPLOAD_ANYWHERE'] = '1'
 print('home =', home)
-for candidate in [str(home / '.ssh' / 'id_rsa'), str(home / 'AppData' / 'Roaming' / 'Termius' / 'x.db'), r'C:\Users\Administrator\Documents\note.txt']:
+for candidate in [str(home / '.ssh' / 'id_rsa'), str(home / 'AppData' / 'Roaming' / 'Termius' / 'x.db'), str(home / 'Documents' / 'note.txt')]:
     try:
         mod._check_upload_source(mod.Path(candidate).resolve())
         print('ALLOWED   :', candidate)
     except ValueError as e:
         print('REFUSED   :', candidate, '->', str(e)[:80])
+del os.environ['TERMIUS_UPLOAD_ANYWHERE']

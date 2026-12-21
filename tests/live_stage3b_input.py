@@ -1,11 +1,12 @@
-"""Live test stage 3b: input tools on the real HHost.JP session (TSV parsing fixed)."""
+"""Live test stage 3b: input tools on the real TERMIUS_LIVE_HOST session (TSV parsing fixed)."""
 import asyncio
 import sys
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
 
 async def main():
     params = StdioServerParameters(command=sys.executable, args=[SERVER])

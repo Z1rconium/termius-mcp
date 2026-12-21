@@ -10,11 +10,18 @@ enabled_tools = ["list_hosts", "list_terminal_sessions", "read_terminal", "conne
 [mcp_servers.termius.env]
 TERMIUS_CDP_PORT = "9222"
 TERMIUS_HOSTKEY = "ask"
-# Optional: restrict connections to these saved host labels.
+# Optional: restrict ALL tools (hosts, terminals, input, SFTP) to these saved host labels.
 # TERMIUS_CONNECT_ALLOW = "dev-box,staging-box"
-# Optional: allow uploads only from these absolute directories (':'-separated).
-# Credential stores such as ~/.ssh are refused either way.
+# Required for sftp_upload by default: absolute directories (':'-separated on POSIX, ';'-separated on Windows).
+# Sensitive files and credential stores (such as ~/.ssh, .env*, *.pem) are refused either way.
 # TERMIUS_UPLOAD_ROOTS = "/Users/me/uploads"
+# Optional security overrides (secure defaults are enabled automatically):
+# TERMIUS_ALLOW_LOCAL_TERMINAL = "0"
+# TERMIUS_RAW_INPUT = "shell"          # shell | interactive | off
+# TERMIUS_REDACT_SECRETS = "1"
+# TERMIUS_MASK_ADDRESSES = "1"
+# TERMIUS_COMMAND_GUARD = "1"
+# TERMIUS_FRAME_OUTPUT = "1"
 # Optional: a readable name for this client in claim listings (default: client-pid-<pid>).
 # TERMIUS_MCP_SESSION_LABEL = "codex"
 # Optional: set to "0" to disable reopening a closed Termius main window when CDP is already open.

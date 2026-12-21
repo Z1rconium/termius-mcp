@@ -463,6 +463,18 @@ test('sftp upload refuses overwriting an existing directory or symlink even with
   assert.equal(f2.uploads(), 0);
 });
 
+test('sftp upload refuses case-insensitive directory or symlink conflict even with on_conflict=replace', async () => {
+  const f1 = fixture();
+  f1.setRemoteEntries([{filename: 'A.TXT', isDirectory: true}]);
+  await assert.rejects(() => f1.bridge.startUpload({...request, on_conflict: 'replace'}), /directory/);
+  assert.equal(f1.uploads(), 0);
+
+  const f2 = fixture();
+  f2.setRemoteEntries([{filename: 'A.TXT', isDirectory: false, isLink: true}]);
+  await assert.rejects(() => f2.bridge.startUpload({...request, on_conflict: 'replace'}), /symbolic link/);
+  assert.equal(f2.uploads(), 0);
+});
+
 test('waitTransfer wakes immediately when native overwrite modal is visible without clicking buttons', async () => {
   const f = fixture();
   let clicked = 0;

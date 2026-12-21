@@ -86,7 +86,8 @@ class FakeBridge:
 
     def _sessions(self):
         return [{"id": t.id, "title": t.name, "name": t.name, "protocol": t.protocol,
-                 "host": None, "address": None, "connected": True,
+                 "host": t.name if t.protocol == "ssh" else None,
+                 "address": None, "connected": True,
                  "active": t.id == self.active, "rendered": True, "via": "pool",
                  "mounted": True} for t in self.terms.values()]
 
@@ -102,7 +103,8 @@ class FakeBridge:
                 "prompt_line": "" if t.busy else last,
                 "before_cursor": "" if t.busy else last,   # cursor sits at the end of the line
                 "cursor_x": 0 if t.busy else len(last),
-                "cursor_row": t.cursor_row + (1 if t.busy else 0), "cols": 120}
+                "cursor_row": t.cursor_row + (1 if t.busy else 0), "cols": 120,
+                "buffer_type": getattr(t, "buffer_type", "normal")}
 
     def _scrollback(self, tid, head=None, tail=None):
         return cap_like_renderer(clean_like_renderer(self.terms[tid].lines), head, tail)
@@ -138,6 +140,10 @@ def lockdir(tmp_path, monkeypatch):
     d.mkdir(mode=0o700)
     monkeypatch.setattr(server, "LOCK_DIR", d)
     monkeypatch.setattr(server, "LOCK_WAIT", 0.3)
+    # Existing mechanical tests exercise local FakeTerm tabs and assert exact output line offsets;
+    # keep secret redaction and dangerous-command blocking ON to catch regressions.
+    monkeypatch.setenv("TERMIUS_ALLOW_LOCAL_TERMINAL", "1")
+    monkeypatch.setenv("TERMIUS_FRAME_OUTPUT", "0")
     return d
 
 

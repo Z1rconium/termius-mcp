@@ -462,8 +462,8 @@
       const {entry, exact} = conflict;
       const isDir = !!entry.isDirectory;
       const isLink = !!(entry.isLink || entry.isSymbolicLink);
-      if (exact && isDir) throw new Error(`remote path already exists as a directory (${entry.filename}); cannot overwrite a directory with a file`);
-      if (exact && isLink) throw new Error(`remote path already exists as a symbolic link (${entry.filename}); handle it manually in Termius`);
+      if (isDir) throw new Error(`remote path already exists as a directory (${entry.filename}); cannot overwrite a directory with a file`);
+      if (isLink) throw new Error(`remote path already exists as a symbolic link (${entry.filename}); handle it manually in Termius`);
       if (on_conflict === 'ask') {
         const base = norm(remote_directory);
         const remotePath = (base === '/' ? '' : base) + '/' + entry.filename;

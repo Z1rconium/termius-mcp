@@ -250,11 +250,15 @@ changed-key dialogs are never accepted automatically.
 2. Call `list_sftp_sessions` (or use the `session_id` that `open_sftp` returned) and
    select the exact remote session ID. Its `panes` show each side's state.
 3. Call `sftp_upload` with the absolute local file path, that session ID, and the
-   exact remote directory. Directories and symbolic links are refused, and so are
-   credential stores such as `~/.ssh`, `~/.aws`, `~/.netrc` and macOS keychains,
-   checked on the resolved path. Set `TERMIUS_UPLOAD_ROOTS` to `:`-separated
-   absolute directories to allow uploads only from there; a value that names no
-   directory (such as `:`) is a configuration error, not "no limit".
+   exact remote directory. Directories, symbolic links, and hard-linked files are
+   refused. `TERMIUS_UPLOAD_ROOTS` (`:`-separated on POSIX, `;`-separated on
+   Windows) must be configured for uploads by default (`TERMIUS_UPLOAD_ANYWHERE=1`
+   opts out). Even inside allowed roots, credential stores (such as `~/.ssh`,
+   `~/.aws`, `~/.netrc`, browser profiles, `~/.gemini`, `~/.cursor`, macOS
+   keychains, Termius data and `Crystalnix.Termius_*` package dirs) and sensitive
+   filenames (`.env*`, `*.pem`, `*.key`, `id_ed25519`, `*history`, etc.) are
+   refused on the resolved path. A value that names no directory (such as `:`) is
+   a configuration error.
 4. By default (`on_conflict="ask"`, or `TERMIUS_SFTP_OVERWRITE=ask`), if a matching
    remote file already exists, `sftp_upload` pauses before starting the transfer and
    returns `status="awaiting_confirmation"` (`needs_confirmation=true`,
@@ -290,8 +294,18 @@ example from a race), `sftp_upload` stops waiting immediately and returns
   input was delivered; inspect the existing session or transfer before retrying.
 - Claims coordinate cooperating MCP processes. They do not block human typing or
   prevent a local process from connecting directly to the debug port.
-- `TERMIUS_CONNECT_ALLOW` restricts `connect_host` only, not access to existing
-  sessions. It is not a complete host-access policy.
+- `TERMIUS_CONNECT_ALLOW` is enforced across all tools (hosts, terminals, input,
+  SFTP listings, and uploads), not only `connect_host`. Local terminal sessions
+  (`protocol == "local"`) are blocked by default (`TERMIUS_ALLOW_LOCAL_TERMINAL=1`
+  opts in).
+- Terminal output is redacted for common secret patterns by default
+  (`TERMIUS_REDACT_SECRETS=0` disables this) and wrapped in
+  `<untrusted-terminal-output nonce="...">` fences (`TERMIUS_FRAME_OUTPUT=0`
+  disables this). Addresses are masked by default (`TERMIUS_MASK_ADDRESSES=0`
+  disables this). `TERMIUS_RAW_INPUT` (`shell`|`interactive`|`off`, default
+  `shell`) and `TERMIUS_COMMAND_GUARD` (default `1`) restrict raw input and
+  high-risk commands; `ctrl-r` is removed from `KEYS`.
+- `requirements-hashed.lock` pins the runtime dependencies with SHA256 hashes.
 
 ## Development and validation
 

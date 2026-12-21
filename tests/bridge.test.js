@@ -180,6 +180,7 @@ test('read(id, from) starts at the given row and reports the cursor line', () =>
   assert.equal(r.prompt_row, 3);
   assert.equal(r.prompt_line, '$');
   assert.equal(r.cursor_row, 3);
+  assert.equal(r.buffer_type, 'normal');
 });
 
 test('read(id, from) never starts in the middle of a wrapped line', () => {

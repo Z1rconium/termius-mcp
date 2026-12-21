@@ -17,10 +17,10 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
-HOST = 'HHost.JP'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
+HOST = os.environ.get("TERMIUS_LIVE_HOST", "example-host")
 REMOTE = '/root'
-TESTFILE = Path(os.environ['USERPROFILE']) / 'Documents' / 'termius-mcp-fulltest.txt'
+TESTFILE = Path(os.environ.get('USERPROFILE', str(Path.home()))) / 'Documents' / 'termius-mcp-fulltest.txt'
 
 RESULTS = []
 
@@ -33,7 +33,7 @@ import asyncio, sys, time
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 async def main():
-    params = StdioServerParameters(command=sys.executable, args=[r"D:\Backup\Documents\coding\termius-mcp\server_win.py"])
+    params = StdioServerParameters(command=sys.executable, args=[r"%SERVER%"])
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as s:
             await s.initialize()
@@ -45,7 +45,7 @@ async def main():
             r = await s.call_tool("release_terminal", {"session": sid})
             print("CHILD release:", r.content[0].text[:120], flush=True)
 asyncio.run(main())
-'''.replace('%TEMP%', os.environ['TEMP'])
+'''.replace('%TEMP%', os.environ['TEMP']).replace('%SERVER%', SERVER)
 
 async def main():
     TESTFILE.parent.mkdir(parents=True, exist_ok=True)
@@ -66,7 +66,7 @@ async def main():
 
             # ---- 1. list_hosts
             r, text = await call('list_hosts', {})
-            record('list_hosts', not r.isError and 'HHost.JP' in text, f'{len(text.splitlines())} hosts')
+            record('list_hosts', not r.isError and HOST in text, f'{len(text.splitlines())} hosts')
 
             # ---- 2. list_terminal_sessions (before)
             r, text = await call('list_terminal_sessions', {})

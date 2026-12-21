@@ -152,7 +152,19 @@ NOT_SHELL = re.compile("|".join([
     r"^sqlite>$|^\s*\.\.\.>$",                    # sqlite3
     r"^irb\(.*\):\d+:\d+[>*\"']$|pry\(.*\)[>*]$",  # ruby
     r"^\S+:\d+(?:\[\d+\])?>$",                    # redis-cli "127.0.0.1:6379>"
+    r"^(?:s?ftp|smb:\s*\\.*)>$",                  # sftp / ftp / smbclient
+    r"^(?:[A-Za-z0-9_-]+\s+)?(?:rs\d+:(?:PRIMARY|SECONDARY)|mongos|enterprise)>$",  # mongosh
+    r"^(?:diskpart>|virsh\s*#|bluetoothctl[^#]*#|\((?:gdb|lldb|pdb|ipdb)\))$",
 ]))
+
+
+_PASSWORD_PROMPT_RE = re.compile(
+    r"(?i)(?:password|passphrase|verification\s+code|one-time\s+code|\bpin|\botp)"
+    r"\s*(?:for\s+\S+\s*)?[:?]\s*$"
+)
+_SHELL_DELIM_RE = re.compile(r"[$#%>❯] ")
+_PROMPT_OMZ_PREFIX_RE = re.compile(r"^(➜ +\S+(?: git:\([^)]*\))?(?: ✗)?) (.*)$")
+_NON_PROMPT_PREFIX_RE = re.compile(r"^(?:Downloading|Progress\b|\d+%)", re.IGNORECASE)
 
 
 def _is_prompt(line: str) -> bool:
@@ -168,6 +180,31 @@ def _at_prompt(read: dict) -> bool:
     before = ANSI.sub("", read.get("before_cursor", ""))
     return (_is_prompt(line) and before.endswith(" ")
             and bool(before.strip()) and line.endswith(before.rstrip()))
+
+
+def _at_shell_line(read: dict) -> tuple[bool, str]:
+    """True when the cursor sits on an idle shell prompt or is editing text on one.
+    Returns (ok, typed_suffix) where typed_suffix is text after the prompt delimiter."""
+    if _at_prompt(read):
+        return True, ""
+    line = ANSI.sub("", read.get("prompt_line", "")).rstrip()
+    before = ANSI.sub("", read.get("before_cursor", ""))
+    if not line:
+        return False, ""
+    omz = _PROMPT_OMZ_PREFIX_RE.match(line)
+    if omz and before.startswith(omz.group(1) + " "):
+        return True, omz.group(2)
+    for m in _SHELL_DELIM_RE.finditer(line):
+        prefix = line[:m.start() + 1]
+        if _NON_PROMPT_PREFIX_RE.match(prefix.strip()):
+            return False, ""
+        if _is_prompt(prefix):
+            if before and not before.startswith(prefix + " "):
+                continue
+            return True, line[m.end():]
+        # The first delimiter belongs to a REPL / PS2 prompt (e.g. "mysql> SELECT ...").
+        return False, ""
+    return False, ""
 
 
 def _awaits_input(read: dict, tail: str) -> bool:
@@ -200,6 +237,17 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
     return value
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name}={raw!r}: expected a boolean (1/0, true/false, yes/no, on/off)")
+
+
 # Claude Code saves an MCP text result over 50,000 characters to a file and warns above
 # 10,000 tokens; other clients have similar limits. 200 lines can exceed that when the
 # lines are long (minified JSON, base64), so text output also has a character budget:
@@ -210,7 +258,7 @@ MAX_LINE_CHARS = _env_int("TERMIUS_MAX_LINE_CHARS", 1000, 80, MAX_OUTPUT_CHARS /
 KEYS = {
     "enter": "\r", "tab": "\t", "esc": "\x1b", "backspace": "\x7f",
     "ctrl-c": "\x03", "ctrl-d": "\x04", "ctrl-u": "\x15", "ctrl-l": "\x0c",
-    "ctrl-z": "\x1a", "ctrl-r": "\x12",
+    "ctrl-z": "\x1a",
     "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D",
     "q": "q", "y": "y", "n": "n",
 }
@@ -231,7 +279,7 @@ debugging port. Each input lands in a real shell on the user's machine or a remo
 - Reading needs no claim: list_terminal_sessions, read_terminal, list_hosts,
   list_sftp_sessions. Pass the exact session id from the listing to every other tool.
 - Type only into a terminal the user asked you to use. claim_terminal before
-  run_command, send_text, send_key or close_terminal; release_terminal when done.
+  run_command, send_text, send_key, switch_terminal or close_terminal; release_terminal when done.
   A terminal claimed by another session belongs to it.
 - connect_host: call with dry_run=true first. Password and host-key prompts are for
   the user; read_terminal and ask them.
@@ -317,7 +365,10 @@ def _reopen_termius_window() -> None:
             "-AppId 'Crystalnix.Termius' "
             "-Command (Join-Path $p.InstallLocation 'app\\Termius.exe')"
         )
-        res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        ps_candidate = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        ps_exe = str(ps_candidate) if ps_candidate.exists() else "powershell.exe"
+        res = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-Command", script],
                              capture_output=True, text=True, timeout=30)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
@@ -639,7 +690,263 @@ class Page:
         return res
 
 
-# ---------- filtering -------------------------------------------------------
+# ---------- filtering & security helpers ------------------------------------
+
+OUTPUT_NONCE = uuid.uuid4().hex[:12]
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_CLOSE_FRAME_RE = re.compile(r"</(untrusted-terminal-output)", re.IGNORECASE)
+_IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+_BRACKET_HOST_PORT_RE = re.compile(r"^\[([^\]]+)\](:\d+)?$")
+
+_REDACT_RULES: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"),
+     "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_GITLAB_TOKEN]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"\b(?:hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}=*"), r"\1[REDACTED]"),
+    (re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)"), r"\1[REDACTED]\3"),
+    (re.compile(r"\b((?:redis|rediss)://:)([^@\s/]+)(@)"), r"\1[REDACTED]\3"),
+    (re.compile(
+        r"(?i)([\"'](?:[a-z0-9_.-]*[_-])?(?:password|passwd|secret|private_key|api_key|access_key|"
+        r"auth_token|access_token|refresh_token|client_secret|db_pass|pgpassword|mysql_pwd)"
+        r"[\"']\s*:\s*)(?:\"[^\"\n]*\"|'[^'\n]*')"
+    ), r'\1"[REDACTED]"'),
+    (re.compile(
+        r"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|private_key|api_key|access_key|"
+        r"auth_token|access_token|refresh_token|client_secret|db_pass|pgpassword|mysql_pwd)"
+        r"[A-Za-z0-9_.-]*\s*(?:=|:)\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;\"'#]+)"
+    ), r"\1[REDACTED]"),
+    (re.compile(
+        r"(?i)(--(?:password|passwd|token|api-key|secret|client-secret)(?:=|\s+))"
+        r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+    ), r"\1[REDACTED]"),
+)
+
+_DANGEROUS_COMMAND_RULES: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
+     "remote script piped to shell"),
+    (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:python3?|perl|ruby)\b"),
+     "remote script piped to interpreter"),
+    (re.compile(r"(?i)\b(?:ba|z|da|k)?sh\b[^\n;|&]*(?:-c\s+[\"']?\$\([^)]*\b(?:curl|wget|fetch)\b|<\(\s*(?:curl|wget|fetch)\b)"),
+     "remote command substitution executed by shell"),
+    (re.compile(r"(?i)\b(?:base64\s+(?:-d|--decode)|xxd\s+-r)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python3?|perl|ruby)\b"),
+     "encoded payload piped to shell/interpreter"),
+    (re.compile(r"/dev/(?:tcp|udp)/"), "reverse shell redirection"),
+    (re.compile(r"(?i)\b(?:nc|ncat|netcat)\b[^\n;|&]*\s(?:-[A-Za-z]*[ec]\b|--exec\b)"),
+     "netcat command execution"),
+    (re.compile(r"(?i)\bbash\s+-i\s+>&"), "interactive bash reverse shell"),
+    (re.compile(r"(?i)\bsocat\b[^\n;|&]*\bexec\s*:"), "socat exec redirection"),
+    (re.compile(r"(?i)\bmkfifo\b[^\n;|&]*\b(?:nc|ncat|netcat|(?:ba|z|da|k)?sh)\b"),
+     "FIFO reverse shell"),
+    (re.compile(r"\brm\b[^\n;&|]*--no-preserve-root\b"), "rm --no-preserve-root"),
+    (re.compile(
+        r"(?:^|[;&|]\s*|\$\(\s*|`\s*)(?:sudo\s+)?rm\b"
+        r"(?=[^\n;&|]*(?:\s--recursive\b|\s-[A-Za-z]*[rR][A-Za-z]*\b))"
+        r"[^\n;&|]*\s+"
+        r"(?:/\*?|~(?:/\*?)?|\$HOME(?:/\*?)?|\$\{HOME\}(?:/\*?)?|/(?:etc|var|usr|boot|home|root)/?)"
+        r"(?=\s|$|[;&|)`])"
+    ), "recursive deletion of root or system/home directory"),
+    (re.compile(r"(?i)\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\b"), "filesystem format/wipe"),
+    (re.compile(r"(?i)\bdd\b[^\n;|&]*\bof=/dev/(?:sd|vd|nvme|hd|xvd|disk|mmcblk)"),
+     "raw disk overwrite"),
+    (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}"), "fork bomb"),
+    (re.compile(r"(?i)(?:>>?|\btee\b)[^\n;|&]*(?:authorized_keys|/etc/sudoers\b)"),
+     "modification of authorized_keys or sudoers"),
+    (re.compile(r"(?i)\b(?:cat|head|tail|less|more|grep|awk|sed|strings|base64|curl|scp)\b[^\n;|&]*/etc/g?shadow\b"),
+     "reading /etc/shadow or /etc/gshadow"),
+)
+
+
+def _redact_enabled() -> bool:
+    return _env_bool("TERMIUS_REDACT_SECRETS", True)
+
+
+def _redact_secrets(text: str) -> str:
+    if not text or not _redact_enabled():
+        return text
+    for pattern, repl in _REDACT_RULES:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def _redact_lines(lines: list[str], head: int | None = None) -> tuple[list[str], int | None]:
+    if not lines or not _redact_enabled():
+        return lines, head
+    if head is not None and 0 <= head < len(lines):
+        left = _redact_secrets("\n".join(lines[:head])).split("\n") if head > 0 else []
+        right = _redact_secrets("\n".join(lines[head:])).split("\n")
+        return left + right, len(left)
+    return _redact_secrets("\n".join(lines)).split("\n"), head
+
+
+def _mask_addresses_enabled() -> bool:
+    return _env_bool("TERMIUS_MASK_ADDRESSES", True)
+
+
+def _mask_single_address(token: str) -> str:
+    t = token.strip()
+    if not t:
+        return t
+    bracket = _BRACKET_HOST_PORT_RE.match(t)
+    suffix = ""
+    if bracket:
+        t, suffix = bracket.group(1), bracket.group(2) or ""
+    elif t.count(":") == 1:
+        host_part, maybe_port = t.rsplit(":", 1)
+        if maybe_port.isdigit():
+            t, suffix = host_part, ":" + maybe_port
+    ipv4 = _IPV4_RE.match(t)
+    if ipv4:
+        return f"{ipv4.group(1)}.{ipv4.group(2)}.*.*{suffix}"
+    if ":" in t:
+        first = next((g for g in t.split(":") if g), "")
+        return f"{first}:*:*{suffix}" if first else f"*:*:*{suffix}"
+    if "." in t:
+        parts = t.split(".")
+        if len(parts) >= 3:
+            return "***." + ".".join(parts[-2:]) + suffix
+        return "***." + parts[-1] + suffix
+    if len(t) <= 1:
+        return "*" + suffix
+    return t[0] + "***" + suffix
+
+
+def _mask_address(addr: str | None) -> str | None:
+    if not addr or not _mask_addresses_enabled():
+        return addr
+    return ",".join(_mask_single_address(part) for part in str(addr).split(","))
+
+
+def _clean_title(name: str | None) -> str:
+    if not name:
+        return ""
+    cleaned = ANSI.sub("", str(name))
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:80]
+
+
+def _command_guard_enabled() -> bool:
+    return _env_bool("TERMIUS_COMMAND_GUARD", True)
+
+
+def _check_command_safety(command: str) -> None:
+    if not command or not _command_guard_enabled():
+        return
+    for pattern, reason in _DANGEROUS_COMMAND_RULES:
+        if pattern.search(command):
+            raise ValueError(
+                f"command blocked by security policy ({reason}); "
+                "run manually in Termius or set TERMIUS_COMMAND_GUARD=0"
+            )
+
+
+def _raw_input_mode() -> str:
+    raw = os.environ.get("TERMIUS_RAW_INPUT", "").strip().lower()
+    if not raw or raw == "shell":
+        return "shell"
+    if raw in ("interactive", "1"):
+        return "interactive"
+    if raw in ("off", "0"):
+        return "off"
+    raise ValueError(
+        f"TERMIUS_RAW_INPUT={raw!r}: expected one of shell, interactive, off"
+    )
+
+
+def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_text: str = "") -> None:
+    if is_key and key_name == "ctrl-c":
+        return
+    mode = _raw_input_mode()
+    if mode == "off":
+        raise RuntimeError(
+            "raw terminal input (send_text / send_key) is disabled by TERMIUS_RAW_INPUT=off; "
+            "use run_command or send_key('ctrl-c')."
+        )
+    tail_check = ANSI.sub("", (before.get("before_cursor") or before.get("prompt_line") or "")).strip()
+    if _PASSWORD_PROMPT_RE.search(tail_check):
+        raise RuntimeError(
+            "terminal is waiting at a password/passphrase prompt; "
+            "ask the user to enter credentials in Termius."
+        )
+    if before.get("buffer_type") == "alternate" and mode != "interactive":
+        if not (is_key and key_name in ("q", "esc")):
+            raise RuntimeError(
+                "alternate-screen program active (e.g. vim/less/top); raw input refused. "
+                "Set TERMIUS_RAW_INPUT=interactive if intentional."
+            )
+        return
+    if mode != "interactive":
+        ok, existing_cmd = _at_shell_line(before)
+        if not ok:
+            raise RuntimeError(
+                "terminal is not at a shell prompt (running program, REPL, or interactive "
+                "confirmation); raw input refused. Ask the user or set TERMIUS_RAW_INPUT=interactive."
+            )
+        if not is_key:
+            _check_command_safety(existing_cmd + typed_text)
+            _check_command_safety(typed_text)
+        elif key_name == "enter":
+            _check_command_safety(existing_cmd)
+
+
+def _frame_output_enabled() -> bool:
+    return _env_bool("TERMIUS_FRAME_OUTPUT", True)
+
+
+def _frame_untrusted(body: str) -> str:
+    if not _frame_output_enabled():
+        return body
+    safe = _CLOSE_FRAME_RE.sub(r"<\\/\1", body)
+    return f'<untrusted-terminal-output nonce="{OUTPUT_NONCE}">\n{safe}\n</untrusted-terminal-output>'
+
+
+def _local_terminal_allowed() -> bool:
+    return _env_bool("TERMIUS_ALLOW_LOCAL_TERMINAL", False)
+
+
+def _is_local_session(s: dict) -> bool:
+    return (s.get("protocol") or "").strip().lower() == "local"
+
+
+def _allowlist() -> set[str] | None:
+    """TERMIUS_CONNECT_ALLOW (comma separated saved host labels). Unset/empty = None
+    (no host allowlist). A value containing only commas/whitespace fails closed."""
+    raw = os.environ.get("TERMIUS_CONNECT_ALLOW", "")
+    if not raw.strip():
+        return None
+    items = {x.strip().lower() for x in raw.split(",") if x.strip()}
+    if not items:
+        raise ValueError(
+            f"TERMIUS_CONNECT_ALLOW is set to {raw!r} but names no host; nothing allowed"
+        )
+    return items
+
+
+def _session_allowed(s: dict) -> tuple[bool, str]:
+    if _is_local_session(s) and not _local_terminal_allowed():
+        return (
+            False,
+            "local terminal sessions are disabled by default; "
+            "set TERMIUS_ALLOW_LOCAL_TERMINAL=1 to allow access.",
+        )
+    allow = _allowlist()
+    if allow is not None:
+        host = (s.get("host") or "").strip().lower()
+        if not host or host not in allow:
+            return (
+                False,
+                f"session {_clean_title(s.get('name'))!r} is not in TERMIUS_CONNECT_ALLOW.",
+            )
+    return True, ""
+
 
 def _clean(lines: list[str]) -> list[str]:
     out, blank = [], False
@@ -717,34 +1024,61 @@ def _window_warning(page: Page) -> str:
             "windows to type.")
 
 
+def _matches_session(s: dict, key: str) -> bool:
+    candidates = [
+        s["id"].lower(),
+        _clean_title(s.get("name")).lower(),
+        _clean_title(s.get("title")).lower(),
+    ]
+    if not _mask_addresses_enabled():
+        candidates.append((s.get("address") or "").lower())
+    return key in candidates
+
+
 async def _resolve(page: Page, session: str | None, strict: bool = False) -> dict:
     # strict = the caller is about to type (or claim). Never type while part of the
     # tab list is invisible: a name that matches one tab here may exist twice.
     if strict and page.windows > 1:
         raise RuntimeError(_window_warning(page) + " Nothing was sent.")
-    sessions = await page.call("sessions")
-    if not sessions:
+    all_sessions = await page.call("sessions")
+    if not all_sessions:
         raise RuntimeError("No open Termius session. Open one in Termius first.")
+    permitted = [s for s in all_sessions if _session_allowed(s)[0]]
     if session:
         key = session.lower()
-        exact = [s for s in sessions
-                 if key in (s["id"].lower(), (s["name"] or "").lower(),
-                            (s["title"] or "").lower(), (s["address"] or "").lower())]
-        hits = exact or [s for s in sessions if s["id"].lower().startswith(key)]
+        exact = [s for s in permitted if _matches_session(s, key)]
+        hits = exact or [s for s in permitted if s["id"].lower().startswith(key)]
         if len(hits) == 1:
             return hits[0]
+        if not hits:
+            blocked = [s for s in all_sessions if not _session_allowed(s)[0]
+                       and (_matches_session(s, key) or s["id"].lower().startswith(key))]
+            if blocked:
+                raise RuntimeError(_session_allowed(blocked[0])[1])
+            if not permitted:
+                raise RuntimeError(
+                    "No permitted Termius sessions are open "
+                    "(check TERMIUS_CONNECT_ALLOW / TERMIUS_ALLOW_LOCAL_TERMINAL)."
+                )
         what = "matches several" if hits else "matches no"
         raise RuntimeError(f"{session!r} {what} session. Open: "
-                           + ", ".join(f"{s['name']} ({s['id'][:8]})" for s in sessions))
-    if len(sessions) == 1:
-        return sessions[0]
-    # Input tools must name the target: falling back to the active tab would send
-    # keystrokes to whichever host the human last clicked, with no warning.
-    active = [s for s in sessions if s["active"]]
-    if not strict and len(active) == 1:
+                           + ", ".join(f"{_clean_title(s['name'])} ({s['id'][:8]})" for s in permitted))
+    if not permitted:
+        if len(all_sessions) == 1:
+            raise RuntimeError(_session_allowed(all_sessions[0])[1])
+        raise RuntimeError(
+            "No permitted Termius sessions are open "
+            "(check TERMIUS_CONNECT_ALLOW / TERMIUS_ALLOW_LOCAL_TERMINAL)."
+        )
+    if len(permitted) == 1:
+        return permitted[0]
+    # Both input and read tools require an explicit session when multiple tabs are open
+    # unless TERMIUS_ALLOW_ACTIVE_FALLBACK=1 is explicitly opted in for reads.
+    active = [s for s in permitted if s["active"]]
+    if not strict and _env_bool("TERMIUS_ALLOW_ACTIVE_FALLBACK", False) and len(active) == 1:
         return active[0]
     raise RuntimeError("Several sessions are open; pass `session`: "
-                       + ", ".join(f"{s['name']} ({s['id'][:8]})" for s in sessions))
+                       + ", ".join(f"{_clean_title(s['name'])} ({s['id'][:8]})" for s in permitted))
 
 
 # Fixed path, NOT tempfile.gettempdir(): a client may give each session its own
@@ -778,6 +1112,10 @@ def _lock_dir() -> Path:
     with contextlib.suppress(FileExistsError):
         LOCK_DIR.mkdir(mode=0o700)
     st = os.lstat(LOCK_DIR)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(st, "st_file_attributes", 0) & reparse_flag:
+        raise RuntimeError(f"lock directory {LOCK_DIR} must not be a symlink or junction "
+                           "(reparse point); nothing was done.")
     if not stat.S_ISDIR(st.st_mode) or (
             _HAS_POSIX_UID and (st.st_uid != os.getuid() or st.st_mode & 0o077)):
         raise RuntimeError(f"lock directory {LOCK_DIR} must be a directory owned by this "
@@ -975,14 +1313,17 @@ def _touch_claim(s: dict) -> None:
 @mcp.tool(annotations=READ)
 async def list_hosts(query: str | None = None) -> str:
     """List saved Termius hosts: label, address, port, group, username, auth type.
-    Passwords and keys are never included. `query` filters by label/address/group."""
+    Passwords and keys are never included. `query` filters by label/address/group.
+    TERMIUS_CONNECT_ALLOW filters the listed hosts; addresses are masked by default
+    (TERMIUS_MASK_ADDRESSES=0 disables masking)."""
     async with Page() as p:
         hosts = await p.call("hosts")
+    hosts = [h for h in hosts if _connect_allowed(h.get("label") or "")]
     if query:
         q = query.lower()
         hosts = [h for h in hosts if any(q in str(h.get(k) or "").lower()
                                          for k in ("label", "address", "group"))]
-    rows = [f"{h['label']}\t{h['username'] or '-'}@{h['address']}:{h['port'] or 22}"
+    rows = [f"{_clean_title(h['label'])}\t{h['username'] or '-'}@{_mask_address(h['address']) or '-'}:{h['port'] or 22}"
             f"\tgroup={h['group'] or '-'}\tauth={h['auth']}"
             + (f"\tjump={h['jump_hosts']}" if h["jump_hosts"] else "")
             for h in hosts]
@@ -993,12 +1334,12 @@ CONNECT_WAIT_MAX = 120
 
 
 def _connect_allowed(label: str) -> bool:
-    """TERMIUS_CONNECT_ALLOW (comma separated labels) limits connect_host. Unset = any
-    saved host; the client's per-call approval is then the only gate."""
-    raw = os.environ.get("TERMIUS_CONNECT_ALLOW", "").strip()
-    if not raw:
+    """TERMIUS_CONNECT_ALLOW (comma separated labels) limits hosts across all tools.
+    Unset = any saved host; the client's per-call approval is then the only gate."""
+    allow = _allowlist()
+    if allow is None:
         return True
-    return label.strip().lower() in {x.strip().lower() for x in raw.split(",") if x.strip()}
+    return bool(label) and label.strip().lower() in allow
 
 
 def _hostkey_mode() -> str:
@@ -1106,7 +1447,7 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
                             f"Claimed by this session; use session='{reuse['id'][:8]}'. "
                             "Pass new_tab=true to open a separate tab instead.")
             if dry_run:
-                return (f"dry run ok: would open {res['label']} ({res['address']}) "
+                return (f"dry run ok: would open {_clean_title(res['label'])} ({_mask_address(res['address'])}) "
                         "in a new tab; nothing was opened.")
             res = await p.call("connectHost", host, False)
             want = (res["label"] or "").lower()
@@ -1143,11 +1484,11 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
     note = ""
     if hostkey:
         note = (f" First-time host key {hostkey['fingerprint'] or '(fingerprint unreadable)'} "
-                f"for {hostkey['address']} was accepted via \"{hostkey['pressed']}\" "
+                f"for {_mask_address(hostkey['address'])} was accepted via \"{hostkey['pressed']}\" "
                 "(TERMIUS_HOSTKEY); verify it if this host is new to you.")
     elif hostkey_err:
         note = f" Host-key prompt left unanswered: {hostkey_err}"
-    return (f"[{s['name']}] opened as tab {s['id'][:8]} — {state}.{note} Claimed by this "
+    return (f"[{_clean_title(s['name'])}] opened as tab {s['id'][:8]} — {state}.{note} Claimed by this "
             f"session; use session='{s['id'][:8]}'.")
 
 
@@ -1156,6 +1497,7 @@ async def list_keychain() -> str:
     is stored), SSH keys, hardware keys, known hosts. No secret material is returned."""
     async with Page() as p:
         k = await p.call("keychain")
+    mask_kh = _allowlist() is not None or _mask_addresses_enabled()
     out = ["identities:"]
     out += [f"  {i['label']}\tuser={i['username'] or '-'}\tpassword={'yes' if i['has_password'] else 'no'}"
             f"\tkey={i['ssh_key'] or '-'}" for i in k["identities"]] or ["  (none)"]
@@ -1165,7 +1507,8 @@ async def list_keychain() -> str:
         out.append("hardware_keys:")
         out += [f"  {x['label']}" for x in k["hardware_keys"]]
     out.append("known_hosts:")
-    out += [f"  {x['hostnames']}\t{x['key_type'] or '-'}" for x in k["known_hosts"]] or ["  (none)"]
+    out += [f"  {_mask_address(x['hostnames']) if mask_kh else x['hostnames']}\t{x['key_type'] or '-'}"
+            for x in k["known_hosts"]] or ["  (none)"]
     return "\n".join(out)
 
 
@@ -1185,11 +1528,16 @@ async def list_terminal_sessions() -> str:
         warn = _window_warning(p)
     if not ss:
         return "(no open sessions — open one in Termius)"
+    allowed_ss = [s for s in ss if _session_allowed(s)[0]]
+    if not allowed_ss:
+        return ("(no permitted open sessions — check TERMIUS_CONNECT_ALLOW / "
+                "TERMIUS_ALLOW_LOCAL_TERMINAL)")
     rows = []
     with _claims_mutex():
-        claims = {s["id"]: _read_claim(s["id"]) for s in ss}
-    for s in ss:
-        cols = [s["id"][:8], s["name"], s["protocol"] or "-", s["address"] or "-",
+        claims = {s["id"]: _read_claim(s["id"]) for s in allowed_ss}
+    for s in allowed_ss:
+        cols = [s["id"][:8], _clean_title(s["name"]), s["protocol"] or "-",
+                _mask_address(s["address"]) or "-",
                 "connected" if s["connected"] else "DISCONNECTED"]
         if s["active"]:
             cols.append("active")
@@ -1254,17 +1602,22 @@ async def read_terminal(session: str | None = None, lines: int = 40, scrollback:
         warn = _window_warning(p)
     if scrollback:
         text = [ANSI.sub("", line).rstrip() for line in data["lines"]]
-        body = _render(text, data["head"], data["omitted"])
+        redacted, rhead = _redact_lines(text, data["head"] if data["omitted"] else None)
+        body = _render(redacted, rhead, data["omitted"])
     else:
         limit = max(1, min(lines, MAX_LINES))
-        body = _render(_clean(data["lines"])[-limit:], limit=limit)
-    return f"[{s['name']}]\n" + body + (f"\n{warn}" if warn else "")
+        cleaned = _clean(data["lines"])[-limit:]
+        redacted, _ = _redact_lines(cleaned)
+        body = _render(redacted, limit=limit)
+    return f"[{_clean_title(s['name'])}]\n" + _frame_untrusted(body) + (f"\n{warn}" if warn else "")
 
 
 @mcp.tool(annotations=TYPE)
 async def send_text(text: str, session: str | None = None) -> str:
     """Send printable text without Enter. A foreground program may act on any input.
-    Use send_key('enter') to submit, or run_command to execute and collect output."""
+    Refused at password prompts, REPLs, and alternate-screen TUIs by default
+    (TERMIUS_RAW_INPUT controls this). Use send_key('enter') to submit, or
+    run_command to execute and collect output."""
     if "\r" in text or "\n" in text:
         raise ValueError("send_text must not contain newlines; use run_command to execute.")
     _validate_text(text)
@@ -1272,19 +1625,24 @@ async def send_text(text: str, session: str | None = None) -> str:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
+            before = await p.call("read", s["id"])
+            _guard_raw_input(before, is_key=False, typed_text=text)
             await p.call("input", s["id"], text)
             await asyncio.sleep(0.3)
             data = await p.call("read", s["id"])
-    return f"[{s['name']}]\n" + _render(_clean(data["lines"])[-3:])
+    redacted, _ = _redact_lines(_clean(data["lines"])[-3:])
+    return f"[{_clean_title(s['name'])}]\n" + _frame_untrusted(_render(redacted))
 
 
 @mcp.tool(annotations=TYPE)
 async def send_key(key: str, session: str | None = None) -> str:
     """Send one control key: enter, tab, esc, backspace, ctrl-c, ctrl-d, ctrl-u, ctrl-l,
-    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
+    ctrl-z, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
     ctrl-c also reaches a command this session's run_command is still waiting on;
-    other input is refused until that call returns."""
-    seq = KEYS.get(key.lower())
+    other input is refused until that call returns. Password prompts, REPLs, and
+    non-shell confirmation prompts are refused by default (TERMIUS_RAW_INPUT)."""
+    key_norm = key.lower()
+    seq = KEYS.get(key_norm)
     if seq is None:
         raise ValueError(f"unknown key {key!r}; one of: {', '.join(KEYS)}")
     async with Page() as p:
@@ -1292,12 +1650,16 @@ async def send_key(key: str, session: str | None = None) -> str:
         # run_command holds the tab lock until it returns, and a client may have moved that
         # call to the background: Ctrl-C has to get past it, or the command cannot be
         # stopped. The claim still decides who may send it, and only this key skips the lock.
-        async with (contextlib.nullcontext() if key.lower() == "ctrl-c" else _tab_lock(s)):
+        async with (contextlib.nullcontext() if key_norm == "ctrl-c" else _tab_lock(s)):
             _require_claim(s)
+            if key_norm != "ctrl-c":
+                before = await p.call("read", s["id"])
+                _guard_raw_input(before, is_key=True, key_name=key_norm)
             await p.call("input", s["id"], seq)
             await asyncio.sleep(0.4)
             data = await p.call("read", s["id"])
-    return f"[{s['name']}]\n" + _render(_clean(data["lines"])[-5:])
+    redacted, _ = _redact_lines(_clean(data["lines"])[-5:])
+    return f"[{_clean_title(s['name'])}]\n" + _frame_untrusted(_render(redacted))
 
 
 def _validate_text(text: str) -> None:
@@ -1455,6 +1817,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines)")
     _validate_text(command)
+    _check_command_safety(command)
     timeout = max(1, min(timeout, 600))
     async with Page() as p:
         s = await _resolve(p, session, strict=True)
@@ -1468,7 +1831,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     if status == "prompt-observed" and body:
         body = body[:-1]            # drop the fresh prompt
         head = min(head, len(body))
-    header = f"[{s['name']}] $ {command}"
+    header = f"[{_clean_title(s['name'])}] $ {command}"
     if status == "prompt-observed":
         header += "\n[status: prompt-observed — heuristic only; exit code unknown]"
     else:
@@ -1484,20 +1847,27 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
                    "text. Use read_terminal(scrollback=true) to inspect]")
     if error:
         header += f"\n[command was submitted; do not automatically retry: {error}]"
-    return header + "\n" + (_render(body, head, captured["omitted"]) if body else "(no output)")
+    if body:
+        redacted, rhead = _redact_lines(body, head if captured["omitted"] else None)
+        rendered = _render(redacted, rhead, captured["omitted"])
+    else:
+        rendered = "(no output)"
+    return header + "\n" + _frame_untrusted(rendered)
 
 
 @mcp.tool(annotations=TYPE)
 async def switch_terminal(session: str) -> str:
-    """Activate an explicitly selected terminal and its containing tab; verify state."""
+    """Activate an explicitly selected, claimed terminal and its containing tab; verify state."""
     async with Page() as p:
         s = await _resolve(p, session, strict=True)
-        await p.call("activateSession", s["id"])
-        for _ in range(20):
-            sessions = await p.call("sessions")
-            if any(t["id"] == s["id"] and t["active"] for t in sessions):
-                return f"[{s['name']}] active (session {s['id']})"
-            await asyncio.sleep(0.1)
+        async with _tab_lock(s):
+            _require_claim(s)
+            await p.call("activateSession", s["id"])
+            for _ in range(20):
+                sessions = await p.call("sessions")
+                if any(t["id"] == s["id"] and t["active"] for t in sessions):
+                    return f"[{_clean_title(s['name'])}] active (session {s['id']})"
+                await asyncio.sleep(0.1)
     raise RuntimeError("activation requested but not confirmed; inspect Termius")
 
 
@@ -1541,7 +1911,31 @@ async def list_sftp_sessions() -> dict:
             sessions = view["sessions"]
         else:
             sessions = await p.call("sftpSessions")
-        return {"view_open": view["view_open"], "sessions": sessions, "panes": view["panes"],
+        allow = _allowlist()
+        filtered_sessions = []
+        for s in sessions:
+            if allow is not None and not s.get("local") and not _connect_allowed(s.get("label") or ""):
+                continue
+            item = dict(s)
+            if item.get("address"):
+                item["address"] = _mask_address(item["address"])
+            filtered_sessions.append(item)
+        filtered_panes = []
+        for pane in view["panes"]:
+            if allow is not None and not pane.get("local") and pane.get("host") \
+                    and not _connect_allowed(pane.get("host") or ""):
+                filtered_panes.append({
+                    "side": pane["side"], "host": "(restricted)", "address": None,
+                    "local": False, "status": "restricted", "session_id": None,
+                    "directory": None, "loading": False, "error": None, "prompt": None,
+                })
+                continue
+            item = dict(pane)
+            if item.get("address"):
+                item["address"] = _mask_address(item["address"])
+            filtered_panes.append(item)
+        return {"view_open": view["view_open"], "sessions": filtered_sessions,
+                "panes": filtered_panes,
                 "hint": None if view["view_open"] else "no SFTP view is open; call open_sftp",
                 "warning": _window_warning(p) or None}
 
@@ -1586,8 +1980,11 @@ async def open_sftp(host: str, side: str = "auto", directory: str | None = None,
         async with _connect_lock("sftp.lock", "open_sftp"):
             plan = await p.call("openSftp", {"label": host, "side": side, "dry_run": dry_run})
             if dry_run:
-                return {**plan, "directory": directory,
-                        "next_step": "call again without dry_run to apply this plan"}
+                out = {**plan, "directory": directory,
+                       "next_step": "call again without dry_run to apply this plan"}
+                if out.get("address"):
+                    out["address"] = _mask_address(out["address"])
+                return out
             loop = asyncio.get_running_loop()
             deadline = loop.time() + wait
             mode = _hostkey_mode()
@@ -1612,6 +2009,8 @@ async def open_sftp(host: str, side: str = "auto", directory: str | None = None,
                       "directory": pane["directory"] if mine else None,
                       "prompt": pane["prompt"] if mine else None,
                       "error": pane["error"] if mine else None}
+            if result.get("address"):
+                result["address"] = _mask_address(result["address"])
             if status == "connected" and directory and directory != result["directory"]:
                 nav = await p.call("sftpChangeDirectory", result["session_id"], directory)
                 result["directory"] = nav["directory"]
@@ -1649,23 +2048,65 @@ async def sftp_transfer_status(transfer_id: str) -> dict:
 UPLOAD_DENY_HOME = (
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/gcloud", ".config/gh",
     ".password-store", ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc",
-    ".codex", ".claude", "Library/Keychains", "Library/Application Support/Termius",
+    ".codex", ".claude", ".gemini", ".cursor", ".continue", ".config/opencode",
+    ".config/hub", ".config/stripe", ".config/solana", ".terraform.d", ".dbt", ".m2", ".gradle",
+    ".vault-token", ".bash_history", ".zsh_history", ".sh_history", ".python_history",
+    ".psql_history", ".mysql_history", ".sqlite_history", ".rediscli_history",
+    ".lesshst", ".viminfo",
+    "Library/Keychains", "Library/Application Support/Termius",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Firefox",
+    "Library/Safari", "Library/Cookies",
+    ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".mozilla",
     # Windows equivalents: Termius' own data directories (they hold decrypted
-    # credentials, like Library/Application Support/Termius on macOS) and the
-    # MSIX package data directory.
+    # credentials, like Library/Application Support/Termius on macOS) and browser/OS
+    # credential stores. Any Crystalnix.Termius_* MSIX package dir is also denied dynamically.
     "AppData/Roaming/Termius", "AppData/Local/Termius",
-    "AppData/Local/Packages/Crystalnix.Termius_0m0t0j9spf6x8",
+    "AppData/Local/Google/Chrome", "AppData/Local/Microsoft/Edge",
+    "AppData/Local/BraveSoftware", "AppData/Roaming/Mozilla/Firefox",
+    "AppData/Local/Microsoft/Credentials", "AppData/Roaming/Microsoft/Credentials",
+    "AppData/Roaming/Microsoft/Protect",
 )
 # Key directories wherever they appear (backups, other users' homes, mounted volumes).
-UPLOAD_DENY_NAMES = {".ssh", ".gnupg"}
+UPLOAD_DENY_NAMES = {".ssh", ".gnupg", ".aws", ".kube", ".azure", ".gcloud"}
+
+_SENSITIVE_SAFE_NAMES = {".env.example", ".env.sample", ".env.template"}
+_SENSITIVE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn")
+_SENSITIVE_SSH_KEYS = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk")
+_SENSITIVE_EXACT_NAMES = {
+    ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc",
+    "credentials.json", "kubeconfig", "terraform.tfstate", "terraform.tfstate.backup",
+}
+
+
+def _is_sensitive_filename(name: str) -> str | None:
+    low = name.casefold()
+    if low in _SENSITIVE_SAFE_NAMES:
+        return None
+    if low == ".env" or low.startswith(".env."):
+        return "environment secret file"
+    if low.endswith(_SENSITIVE_EXTENSIONS):
+        return f"key/credential extension ({Path(low).suffix})"
+    if not low.endswith(".pub") and (
+            low in _SENSITIVE_SSH_KEYS or any(low.startswith(k + ".") for k in _SENSITIVE_SSH_KEYS)):
+        return "SSH private key filename"
+    if low.startswith(".") and low.endswith("_history"):
+        return "shell/tool history file"
+    if low in _SENSITIVE_EXACT_NAMES:
+        return "credential/state filename"
+    if low.startswith(("client_secret", "service-account")) and low.endswith(".json"):
+        return "service credential JSON"
+    return None
 
 
 def _upload_roots() -> list[Path]:
     """TERMIUS_UPLOAD_ROOTS: absolute directories separated by os.pathsep
-    (':' on POSIX, ';' on Windows). Unset or empty = any
-    path outside the protected locations. A relative entry, or a value that names no
-    directory at all (":", "  "), is a configuration error: an intended limit must never
-    silently become no limit."""
+    (':' on POSIX, ';' on Windows). Unset or empty refuses uploads by default unless
+    TERMIUS_UPLOAD_ANYWHERE=1 is set. A relative entry, or a value that names no
+    directory at all (":", "  "), is a configuration error."""
     raw = os.environ.get("TERMIUS_UPLOAD_ROOTS", "")
     roots = []
     for entry in filter(None, (x.strip() for x in raw.split(os.pathsep))):
@@ -1691,13 +2132,34 @@ def _check_upload_source(path: Path) -> None:
             if parts[:len(bp)] == bp:
                 raise ValueError(f"upload refused: {path} is inside protected ~/{rel}; "
                                  "nothing uploaded")
+    for base in {home / "AppData/Local/Packages", (home / "AppData/Local/Packages").resolve()}:
+        bp = [p.casefold() for p in base.parts]
+        if len(parts) > len(bp) and parts[:len(bp)] == bp \
+                and parts[len(bp)].startswith("crystalnix.termius_"):
+            raise ValueError(f"upload refused: {path} is inside protected Termius package "
+                             "directory; nothing uploaded")
     hit = UPLOAD_DENY_NAMES.intersection(parts)
     if hit:
         raise ValueError(f"upload refused: {path} is inside a {sorted(hit)[0]} directory; "
                          "nothing uploaded")
+    reason = _is_sensitive_filename(path.name)
+    if reason:
+        raise ValueError(f"upload refused: {path.name} matches protected {reason}; nothing uploaded")
+    if path.exists():
+        nlink = path.stat().st_nlink
+        if nlink > 1 and not _env_bool("TERMIUS_ALLOW_HARDLINK_UPLOAD", False):
+            raise ValueError(f"upload refused: {path} has multiple hard links (nlink={nlink}); "
+                             "nothing uploaded")
     roots = _upload_roots()
-    if roots and not any(path.is_relative_to(r) for r in roots):
-        raise ValueError(f"upload refused: {path} is outside TERMIUS_UPLOAD_ROOTS; nothing uploaded")
+    if roots:
+        if not any(path.is_relative_to(r) for r in roots):
+            raise ValueError(f"upload refused: {path} is outside TERMIUS_UPLOAD_ROOTS; nothing uploaded")
+    elif not _env_bool("TERMIUS_UPLOAD_ANYWHERE", False):
+        raise ValueError(
+            "upload refused: TERMIUS_UPLOAD_ROOTS is not configured "
+            "(set TERMIUS_UPLOAD_ROOTS to allowed directories, or TERMIUS_UPLOAD_ANYWHERE=1); "
+            "nothing uploaded"
+        )
 
 
 OVERWRITE_MODES = ("ask", "replace")
@@ -1766,6 +2228,14 @@ async def sftp_upload(local_path: str, sftp_session: str, remote_directory: str,
     async with Page() as p:
         if p.windows > 1:
             raise RuntimeError(_window_warning(p) + " Nothing uploaded.")
+        if _allowlist() is not None:
+            view = await p.call("sftpPanes")
+            sessions = view.get("sessions", []) if view.get("view_open") else []
+            target = next((s for s in sessions if s.get("id") == sftp_session and not s.get("local")), None)
+            if not target or not _connect_allowed(target.get("label") or ""):
+                raise RuntimeError(
+                    f"SFTP session {sftp_session!r} is not in TERMIUS_CONNECT_ALLOW; nothing uploaded."
+                )
         try:
             result = await p.call("startUpload", request)
         except (TimeoutError, websockets.ConnectionClosed) as exc:

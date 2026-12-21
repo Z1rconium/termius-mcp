@@ -35,8 +35,8 @@ Optional flags:
 - `-SkipTests` — set up the environment only.
 - `-Live` — additionally run the live functional test (`tests/live_full_retest.py`);
   requires Termius running with the debug port open (see §4). The live test
-  connects to the saved host `HHost.JP` — edit the `HOST` constant in that script
-  to point at one of your own saved hosts before running it.
+  connects to the saved host in `$env:TERMIUS_LIVE_HOST` — set it
+  to one of your own saved hosts before running it.
 
 Manual equivalent:
 

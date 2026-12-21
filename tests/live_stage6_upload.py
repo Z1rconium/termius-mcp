@@ -9,7 +9,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
+HOST = os.environ.get("TERMIUS_LIVE_HOST", "example-host")
 TESTFILE = Path(os.environ.get('USERPROFILE', tempfile.gettempdir())) / 'Documents' / 'termius-mcp-win-test.txt'
 REMOTE = '/root'
 
@@ -55,7 +56,7 @@ async def main():
             except Exception as e:
                 print('parse:', e)
             if not sftp_id:
-                r, text = await call('open_sftp', {'host': 'HHost.JP', 'directory': REMOTE, 'wait': 45})
+                r, text = await call('open_sftp', {'host': HOST, 'directory': REMOTE, 'wait': 45})
                 try:
                     sftp_id = json.loads(text)['session_id']
                 except Exception as e:

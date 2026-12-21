@@ -142,7 +142,9 @@ claude mcp add termius -s user -e TERMIUS_CDP_PORT=9222 -e TERMIUS_HOSTKEY=ask -
 
 调用 `open_sftp`（先用 `dry_run=true`）传入已保存主机的标签，可选 `directory`：需要时它会先打开 SFTP 页面，通过 Termius 自身的连接流程在一侧面板连接该主机，另一侧为空时设为 Local，并进入目标目录。已显示该主机的面板会被复用，再次调用只切换目录。两侧都是远端主机时须指定 `side`；仍在连接中、或有已编辑未回传文件的面板不会被替换。密码提示留给用户处理（结果中的 `prompt`）。也可以手动准备面板。
 调用 `list_sftp_sessions` 获取远端会话 ID（其中 `panes` 显示两侧状态），或直接使用 `open_sftp` 返回的 `session_id`，再向 `sftp_upload` 提供本地绝对路径、该 ID 和目标目录。
-本版本只上传单个普通文件，不上传目录或符号链接；按解析后的真实路径拒绝 `~/.ssh`、`~/.aws`、`~/.netrc`、macOS 钥匙串等凭据位置。设置 `TERMIUS_UPLOAD_ROOTS`（以 `:` 分隔的绝对目录）可进一步只允许这些目录；若取值中没有任何目录（如 `:`），按配置错误处理，不会当成“未限制”。`connect_host` 打开终端标签，`open_sftp` 连接 SFTP 面板。
+本版本只上传单个普通文件，不上传目录、符号链接或硬链接；默认要求显式配置 `TERMIUS_UPLOAD_ROOTS`（POSIX 用 `:`、Windows 用 `;` 分隔的绝对目录，未配置时拒绝上传，设 `TERMIUS_UPLOAD_ANYWHERE=1` 可放宽）；若取值中没有任何目录（如 `:`），按配置错误处理。即使在允许目录内，也会按解析后的真实路径拒绝 `~/.ssh`、`~/.aws`、`~/.netrc`、`~/.gemini`、`~/.cursor`、浏览器凭据目录、macOS 钥匙串、Termius 数据目录与 `Crystalnix.Termius_*` 包目录，以及 `.env*`、`*.pem`、`*.key`、`id_ed25519`、`*history` 等敏感文件名。`connect_host` 打开终端标签，`open_sftp` 连接 SFTP 面板。`TERMIUS_CONNECT_ALLOW` 对全部工具（含已打开终端和 SFTP）生效；本地终端默认禁止（设 `TERMIUS_ALLOW_LOCAL_TERMINAL=1` 开启）。
+
+默认安全策略：终端输出自动脱敏常见凭据（`TERMIUS_REDACT_SECRETS=0` 关闭）并用 `<untrusted-terminal-output nonce="...">` 包裹（`TERMIUS_FRAME_OUTPUT=0` 关闭）；主机地址默认掩码（`TERMIUS_MASK_ADDRESSES=0` 关闭）；`switch_terminal` 需先认领；多标签下 `read_terminal` 须显式传 `session`；`KEYS` 移除 `ctrl-r`，`send_text`/`send_key` 默认拒绝密码/REPL/确认提示和备用屏（`TERMIUS_RAW_INPUT=shell|interactive|off`），`run_command` 默认拦截高危命令（`TERMIUS_COMMAND_GUARD=0` 关闭）。`requirements-hashed.lock` 提供带 SHA256 校验的运行依赖锁文件。
 
 等待超时不会取消上传。使用返回的 `transfer_id` 查询 `sftp_transfer_status`，不要重复上传。
 默认情况下（`on_conflict="ask"`，或环境变量 `TERMIUS_SFTP_OVERWRITE=ask`），若远端目标目录已存在同名（或仅大小写不同）文件，`sftp_upload` 会在真正触发传输前暂停并返回 `status="awaiting_confirmation"`（`needs_confirmation=true`、`prompt="overwrite"`），由 AI 暂停并询问用户是否执行覆盖；仅在用户明确确认后，才以 `on_conflict="replace"` 重新调用（若需要全局默认覆盖，可设 `TERMIUS_SFTP_OVERWRITE=replace`）。

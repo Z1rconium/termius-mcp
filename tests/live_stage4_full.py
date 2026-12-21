@@ -1,31 +1,33 @@
 """Live test stage 4: full input chain in one process + cross-process claim exclusion."""
 import asyncio
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
-SID = '9f46942a'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
+SID = os.environ.get("TERMIUS_LIVE_SESSION", "00000000")
 
 CHILD = r'''
 import asyncio, sys, time
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 async def main():
-    params = StdioServerParameters(command=sys.executable, args=[r"D:\Backup\Documents\coding\termius-mcp\server_win.py"])
+    params = StdioServerParameters(command=sys.executable, args=[r"%SERVER%"])
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as s:
             await s.initialize()
-            r = await s.call_tool("claim_terminal", {"session": "9f46942a"})
+            r = await s.call_tool("claim_terminal", {"session": "%SID%"})
             print("CHILD claim:", r.content[0].text[:200], flush=True)
             time.sleep(25)
-            r = await s.call_tool("release_terminal", {"session": "9f46942a"})
+            r = await s.call_tool("release_terminal", {"session": "%SID%"})
             print("CHILD release:", r.content[0].text[:200], flush=True)
 asyncio.run(main())
-'''
+'''.replace('%SERVER%', SERVER).replace('%SID%', SID)
 
 async def main():
     params = StdioServerParameters(command=sys.executable, args=[SERVER])

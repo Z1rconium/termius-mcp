@@ -187,6 +187,7 @@ def test_run_command_uses_wait_capture_when_supported(lockdir, monkeypatch):
 def test_sftp_upload_uses_wait_transfer_when_supported(bridge, monkeypatch, tmp_path):
     f = tmp_path / "sample.txt"
     f.write_text("abc")
+    monkeypatch.setenv("TERMIUS_UPLOAD_ROOTS", str(tmp_path))
     bridge.supports_wait = True
     calls = []
 

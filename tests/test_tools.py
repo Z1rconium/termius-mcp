@@ -80,7 +80,13 @@ def test_input_must_name_the_tab_when_several_are_open(bridge):
         run(server.claim_terminal(None))
 
 
-def test_reads_fall_back_to_the_active_tab(bridge):
+def test_reads_require_explicit_session_when_several_are_open(bridge, monkeypatch):
+    with pytest.raises(RuntimeError, match="Several sessions are open"):
+        run(server.read_terminal())
+    monkeypatch.setenv("TERMIUS_ALLOW_ACTIVE_FALLBACK", "1")
+    assert run(server.read_terminal()).startswith(f"[{LOCAL}]")
+    monkeypatch.delenv("TERMIUS_ALLOW_ACTIVE_FALLBACK", raising=False)
+    del bridge.terms[next(i for i in bridge.terms if i.startswith("bbbb"))]
     assert run(server.read_terminal()).startswith(f"[{LOCAL}]")
 
 

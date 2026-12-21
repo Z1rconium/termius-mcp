@@ -1,11 +1,15 @@
 """Live test stage 5: real open_sftp + list_sftp_sessions + sftp_upload blocker re-confirm."""
 import asyncio
+import os
 import sys
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = r'D:\Backup\Documents\coding\termius-mcp\server_win.py'
+SERVER = str(Path(__file__).resolve().parent.parent / "server.py")
+HOST = os.environ.get("TERMIUS_LIVE_HOST", "example-host")
+TESTFILE = Path.home() / "Documents" / "termius-mcp-win-test.txt"
 
 async def main():
     params = StdioServerParameters(command=sys.executable, args=[SERVER])
@@ -21,7 +25,7 @@ async def main():
                 print()
                 return r, text
 
-            await call('open_sftp', {'host': 'HHost.JP', 'directory': '/root', 'wait': 45})
+            await call('open_sftp', {'host': HOST, 'directory': '/root', 'wait': 45})
             r, text = await call('list_sftp_sessions', {})
             # try upload with whatever session id came back (expect the path blocker)
             import json, re
@@ -29,7 +33,7 @@ async def main():
             sid = m.group(1) if m else 'local-session'
             print('using sftp session id:', sid)
             await call('sftp_upload', {
-                'local_path': r'C:\Users\Administrator\Documents\termius-mcp-win-test.txt',
+                'local_path': str(TESTFILE),
                 'sftp_session': sid,
                 'remote_directory': '/root',
             })

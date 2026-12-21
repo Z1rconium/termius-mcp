@@ -44,14 +44,14 @@
     },
     "connect_allow": {
       "type": "string",
-      "title": "Hosts connect_host and open_sftp may open",
-      "description": "Comma-separated saved host labels. Empty allows any saved host; existing terminals are not restricted.",
+      "title": "Hosts allowed across Termius tools",
+      "description": "Comma-separated saved host labels enforced across hosts, terminals, input, SFTP listings, and uploads. Empty allows any saved host.",
       "default": ""
     },
     "upload_roots": {
       "type": "string",
       "title": "Upload directories",
-      "description": "Colon-separated absolute directories sftp_upload may read from. Empty allows any path outside credential stores such as ~/.ssh, which are always refused.",
+      "description": "Absolute directories sftp_upload may read from (':'-separated on macOS/Linux, ';'-separated on Windows). Required by default unless TERMIUS_UPLOAD_ANYWHERE=1. Sensitive files and credential stores such as ~/.ssh are always refused.",
       "default": ""
     },
     "session_label": {

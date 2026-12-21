@@ -24,26 +24,52 @@ authentication of other same-user processes.
 
 - Host/keychain listings return selected metadata, not password or private-key
   fields. `list_keychain` is not registered unless `TERMIUS_ENABLE_KEYCHAIN=1`.
-  Terminal output can still contain secrets, host addresses or private
-  files printed by the user or a command. Review it before sharing transcripts.
-- `sftp_upload` refuses credential stores on the resolved local path (`~/.ssh`,
-  `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.netrc`, `~/.codex`, `~/.claude`, macOS
-  keychains and similar, plus any `.ssh`/`.gnupg` directory), even inside
-  `TERMIUS_UPLOAD_ROOTS`. That variable optionally limits uploads to listed
-  directories; a value naming no directory is refused as a configuration error.
-  Neither replaces the client's own approval of each upload.
-- `connect_host` can connect a saved host using its Termius configuration. By
-  default, any saved label is eligible. `TERMIUS_CONNECT_ALLOW` limits new
-  connections by label; it does not constrain existing terminal sessions or SFTP.
+  Addresses in host, session, SFTP and `known_hosts` listings are masked by default
+  (`TERMIUS_MASK_ADDRESSES=0` disables this). Terminal output is redacted for
+  common secret patterns (PEM keys, API keys, JWTs, Bearer headers, URL passwords,
+  and secret assignments) by default (`TERMIUS_REDACT_SECRETS=0` disables this) and
+  wrapped in `<untrusted-terminal-output nonce="...">` fences
+  (`TERMIUS_FRAME_OUTPUT=0` disables this). Redaction is defense-in-depth, not a
+  guarantee; review output before sharing transcripts.
+- Local terminal sessions (`protocol == "local"`) are blocked by default to avoid
+  escaping an agent sandbox (`TERMIUS_ALLOW_LOCAL_TERMINAL=1` opts in).
+- `sftp_upload` refuses uploads unless `TERMIUS_UPLOAD_ROOTS` is configured (set
+  `TERMIUS_UPLOAD_ROOTS` to `:`-separated absolute directories on POSIX or
+  `;`-separated on Windows; `TERMIUS_UPLOAD_ANYWHERE=1` opts out of roots). Even
+  inside allowed roots, credential stores (`~/.ssh`, `~/.gnupg`, `~/.aws`,
+  `~/.kube`, `~/.netrc`, `~/.codex`, `~/.claude`, `~/.gemini`, `~/.cursor`,
+  browser profiles, macOS keychains, Termius data and `Crystalnix.Termius_*`
+  package directories), sensitive filenames (`.env*`, `*.pem`, `*.key`,
+  `id_ed25519`, `*history`, etc.), and hard-linked files (`st_nlink > 1`;
+  `TERMIUS_ALLOW_HARDLINK_UPLOAD=1` overrides) are refused. A roots value naming
+  no directory is refused as a configuration error. None of this replaces the
+  client's own approval of each upload.
+- `TERMIUS_CONNECT_ALLOW` (comma-separated saved host labels) is enforced across
+  all tools: `list_hosts`, `list_terminal_sessions`, `read_terminal`,
+  `claim_terminal`, `run_command`, `send_text`, `send_key`, `switch_terminal`,
+  `close_terminal`, `list_sftp_sessions`, `open_sftp`, `connect_host`, and
+  `sftp_upload`. Unset means any saved host is eligible; a comma-only value fails
+  closed.
+- Multiple open sessions require an explicit `session` parameter for reads as
+  well as input (`TERMIUS_ALLOW_ACTIVE_FALLBACK=1` restores read fallback to the
+  active tab). `switch_terminal` requires an active claim on the target tab.
+- `send_text` and `send_key` remove `ctrl-r` and refuse password prompts, REPLs,
+  confirmation prompts, and alternate-screen TUIs by default
+  (`TERMIUS_RAW_INPUT=shell|interactive|off`). `run_command` (and shell-mode
+  `send_text` / `send_key('enter')`) blocks high-risk command patterns by default
+  (`TERMIUS_COMMAND_GUARD=0` disables this). Terminal titles are stripped of
+  ANSI/control characters before returning.
 - First-time host-key prompts default to `TERMIUS_HOSTKEY=ask`. Changed-key
   dialogs are never automatically accepted. Optional `add` and `once` modes relax
   first-use confirmation and should be an explicit operator choice.
 - Commands and input can execute destructive operations with the remote account's
   privileges. Tool annotations describe this risk; the MCP client must enforce
-  its own approvals. Prompt checks are not a shell sandbox.
+  its own approvals. Prompt checks and command guards are not a shell sandbox.
 - Terminal claims and file locks coordinate cooperating MCP processes. They do
   not stop human typing, same-user tampering, or direct debug-port access. Several
   agents using one server process share that process's claims.
+- `requirements-hashed.lock` provides SHA256-verified pins matching
+  `requirements.lock` for hardened installs (`pip install --require-hashes -r requirements-hashed.lock`).
 
 ## Command observation
 

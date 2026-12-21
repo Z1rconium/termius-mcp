@@ -285,6 +285,7 @@
       cursor_x: b.cursorX,
       before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
       cols: a.terminal.cols,
+      buffer_type: (b && b.type) || 'normal',
     };
   };
   const captureRevision = (c, digest) => {
@@ -601,6 +602,7 @@
         cursor_x: b.cursorX,
         before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
         cols: a.terminal.cols,
+        buffer_type: (b && b.type) || 'normal',
       };
     },
 
