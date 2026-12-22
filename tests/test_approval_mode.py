@@ -170,3 +170,23 @@ def test_noop_write_preserves_existing_backup(home):
     saved = backup.read_bytes()
     assert am.main(["all-approved"], confirm=lambda prompt: True) == 0
     assert backup.read_bytes() == saved
+
+
+def test_crlf_configs_keep_crlf_and_switch_cleanly(home, capsys):
+    claude_crlf = (json.dumps({"model": "m", "permissions": {
+        "allow": ["mcp__termius__*"], "ask": list(am.RULES)}}, indent=2) + "\n").replace("\n", "\r\n").encode("utf-8")
+    codex_crlf = CODEX.replace("\n", "\r\n").encode("utf-8")
+    am.claude_path().write_bytes(claude_crlf)
+    am.codex_path().write_bytes(codex_crlf)
+
+    assert am.main(["all-approved"], confirm=lambda prompt: True) == 0
+    assert modes(capsys) == ["Claude Code: all-approved", "Codex: all-approved"]
+    for path in (am.claude_path(), am.codex_path()):
+        raw = path.read_bytes()
+        assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
+
+    assert am.main(["all-approved"], confirm=lambda prompt: True) == 0
+    assert Path(f"{am.codex_path()}.bak-approval-mode").read_bytes() == codex_crlf
+
+    assert am.main(["ask"]) == 0
+    assert modes(capsys) == ["Claude Code: ask", "Codex: ask"]

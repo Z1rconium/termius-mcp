@@ -135,7 +135,9 @@ def claude_text(text: str, mode: str) -> str:
                     changed = True
         if changed:
             permissions["allow"] = allow
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    eol = "\r\n" if "\r\n" in text else "\n"
+    out = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return out.replace("\n", eol)
 
 
 # ---- Codex -------------------------------------------------------------------
@@ -159,7 +161,8 @@ def codex_mode(text: str) -> str | None:
 def codex_text(text: str, mode: str) -> str:
     value = CODEX_VALUE[mode]
     line = f'approval_mode = "{value}"'
-    new = text
+    eol = "\r\n" if "\r\n" in text else "\n"
+    new = text.replace("\r\n", "\n")
     for tool in TOOLS:
         header = re.search(rf"^\[mcp_servers\.{SERVER}\.tools\.{tool}\][ \t]*(?:#.*)?$", new, re.M)
         if not header:
@@ -185,9 +188,10 @@ def codex_text(text: str, mode: str) -> str:
     tools = wanted["mcp_servers"][SERVER].setdefault("tools", {})
     for tool in TOOLS:
         tools.setdefault(tool, {})["approval_mode"] = value
-    if tomllib.loads(new) != wanted:
+    result = new.replace("\n", eol)
+    if tomllib.loads(result) != wanted:
         raise RuntimeError("could not edit the Codex config safely; nothing was changed")
-    return new
+    return result
 
 
 # ---- files -------------------------------------------------------------------
