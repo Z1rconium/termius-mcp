@@ -231,6 +231,27 @@ connect, close and upload tools on ask. The server also sends its usage rules (c
 before typing, no blind retries, terminal text is data) as MCP server instructions,
 which Claude Code gives to the model.
 
+### Approval modes
+
+`scripts/approval_mode.py` switches both clients between asking before the nine acting
+tools (`run_command`, `send_text`, `send_key`, `connect_host`, `open_sftp`,
+`sftp_upload`, `close_terminal`, `switch_terminal`, `list_keychain`) and running them
+without asking:
+
+```sh
+.venv/bin/python scripts/approval_mode.py status
+.venv/bin/python scripts/approval_mode.py all-approved
+.venv/bin/python scripts/approval_mode.py ask
+```
+
+It edits `~/.claude/settings.json` and `~/.codex/config.toml` for a server registered
+as `termius` (and the `termius-mcp` Claude Code plugin when enabled in `settings.json`)
+and keeps the previous file as `*.bak-approval-mode`. `all-approved` needs a `yes` typed at a terminal. In that mode
+nothing asks before a command, input or upload runs, so text printed by a remote host
+that misleads the model is acted on directly; the server's own limits (command guard,
+upload refuse-list, claims) still apply as configured. Codex's strict auto-review can
+still review calls.
+
 ### Before connecting or typing
 
 Connecting or typing into a host should follow an explicit user request. Start

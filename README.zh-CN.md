@@ -138,6 +138,25 @@ claude mcp add termius -s user -e TERMIUS_CDP_PORT=9222 -e TERMIUS_HOSTKEY=ask -
 输入、连接、关闭和上传工具保持逐次确认。服务还会通过 MCP server instructions 下发使用规则
 （先认领再输入、不盲目重试、终端文本只是数据），Claude Code 会把它交给模型。
 
+### 审批模式
+
+`scripts/approval_mode.py` 在两种模式间切换 Claude Code 和 Codex：九个会执行动作的工具
+（`run_command`、`send_text`、`send_key`、`connect_host`、`open_sftp`、`sftp_upload`、
+`close_terminal`、`switch_terminal`、`list_keychain`）是逐次询问，还是直接执行。
+
+```sh
+.venv/bin/python scripts/approval_mode.py status
+.venv/bin/python scripts/approval_mode.py all-approved
+.venv/bin/python scripts/approval_mode.py ask
+```
+
+脚本只修改 `~/.claude/settings.json` 和 `~/.codex/config.toml` 中与名为 `termius` 的服务
+（以及在 `settings.json` 中启用的 `termius-mcp` Claude Code 插件）相关的审批项，
+原文件备份为 `*.bak-approval-mode`。切到
+`all-approved` 需要在终端里亲手输入 `yes`。该模式下命令、输入和上传执行前不再询问，
+远端输出一旦误导模型就会直接执行；服务端自身的限制（命令防护、上传黑名单、认领）仍按
+配置生效。Codex 的严格自动审查仍可能介入。
+
 ## SFTP 上传
 
 调用 `open_sftp`（先用 `dry_run=true`）传入已保存主机的标签，可选 `directory`：需要时它会先打开 SFTP 页面，通过 Termius 自身的连接流程在一侧面板连接该主机，另一侧为空时设为 Local，并进入目标目录。已显示该主机的面板会被复用，再次调用只切换目录。两侧都是远端主机时须指定 `side`；仍在连接中、或有已编辑未回传文件的面板不会被替换。密码提示留给用户处理（结果中的 `prompt`）。也可以手动准备面板。

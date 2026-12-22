@@ -27,9 +27,15 @@ authentication of other same-user processes.
   Addresses in host, session, SFTP and `known_hosts` listings are masked by default
   (`TERMIUS_MASK_ADDRESSES=0` disables this). Terminal output is redacted for
   common secret patterns (PEM keys, API keys, JWTs, Bearer headers, URL passwords,
-  and secret assignments) by default (`TERMIUS_REDACT_SECRETS=0` disables this) and
-  wrapped in `<untrusted-terminal-output nonce="...">` fences
-  (`TERMIUS_FRAME_OUTPUT=0` disables this). Redaction is defense-in-depth, not a
+  secret assignments, password flags and hashes, cookies) by default
+  (`TERMIUS_REDACT_SECRETS=0` disables this) and wrapped in
+  `<untrusted-terminal-output nonce="...">` fences with a new nonce per result
+  (`TERMIUS_FRAME_OUTPUT=0` disables this and the `notice` field of SFTP results).
+  Private keys whose `BEGIN` line scrolled above the read window or into the omitted
+  middle are redacted via renderer buffer tracking and headless `END`-block matching;
+  an isolated middle fragment printed without either marker ever entering the buffer
+  cannot be recognised as a key.
+  `list_hosts(query=...)` matches a masked address only in full. Redaction is defense-in-depth, not a
   guarantee; review output before sharing transcripts.
 - Local terminal sessions (`protocol == "local"`) are blocked by default to avoid
   escaping an agent sandbox (`TERMIUS_ALLOW_LOCAL_TERMINAL=1` opts in).
@@ -40,7 +46,9 @@ authentication of other same-user processes.
   `~/.kube`, `~/.netrc`, `~/.codex`, `~/.claude`, `~/.gemini`, `~/.cursor`,
   browser profiles, macOS keychains, Termius data and `Crystalnix.Termius_*`
   package directories), sensitive filenames (`.env*`, `*.pem`, `*.key`,
-  `id_ed25519`, `*history`, etc.), and hard-linked files (`st_nlink > 1`;
+  `id_ed25519`, `*history`, `*.env`, `secrets.yaml`, etc.), AI client, cloud CLI and
+  database client configurations, shell profiles whose content matches a secret
+  pattern, and hard-linked files (`st_nlink > 1`;
   `TERMIUS_ALLOW_HARDLINK_UPLOAD=1` overrides) are refused. A roots value naming
   no directory is refused as a configuration error. None of this replaces the
   client's own approval of each upload.
@@ -56,8 +64,10 @@ authentication of other same-user processes.
 - `send_text` and `send_key` remove `ctrl-r` and refuse password prompts, REPLs,
   confirmation prompts, and alternate-screen TUIs by default
   (`TERMIUS_RAW_INPUT=shell|interactive|off`). `run_command` (and shell-mode
-  `send_text` / `send_key('enter')`) blocks high-risk command patterns by default
-  (`TERMIUS_COMMAND_GUARD=0` disables this). Terminal titles are stripped of
+  `send_text` / `send_key('enter')` on a shell prompt line, in every raw-input mode)
+  blocks high-risk command patterns by default
+  (`TERMIUS_COMMAND_GUARD=0` disables this). The patterns catch mistakes, not a
+  deliberate evasion. Input with invisible format characters is refused. Terminal titles are stripped of
   ANSI/control characters before returning.
 - First-time host-key prompts default to `TERMIUS_HOSTKEY=ask`. Changed-key
   dialogs are never automatically accepted. Optional `add` and `once` modes relax
@@ -65,6 +75,8 @@ authentication of other same-user processes.
 - Commands and input can execute destructive operations with the remote account's
   privileges. Tool annotations describe this risk; the MCP client must enforce
   its own approvals. Prompt checks and command guards are not a shell sandbox.
+  `scripts/approval_mode.py all-approved` removes those approvals for the nine acting
+  tools in Claude Code and Codex; only the server-side limits remain then.
 - Terminal claims and file locks coordinate cooperating MCP processes. They do
   not stop human typing, same-user tampering, or direct debug-port access. Several
   agents using one server process share that process's claims.
@@ -76,6 +88,9 @@ authentication of other same-user processes.
 Common REPL and shell continuation prompts (`>`, `>>>`, `dquote>`, `db=#`,
 `mysql>` and similar) are refused, but the prompt heuristic can still mistake
 another program's prompt for a shell.
+A line with text after a prompt symbol counts as already typed, even if it ends in
+another one. A personal prompt with `$ `, `# `, `% `, `> ` or `❯ ` in its middle is
+therefore refused.
 `prompt-observed` does not establish an exit code. Terminal text is rendered,
 filtered and capped, rather than a complete byte-exact execution log. Buffer
 loss and observation failure are reported explicitly. A timeout or lost

@@ -13,6 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # is only a compatibility alias of it, so the whole suite imports server here.
 import server  # noqa: E402
 
+# The URL prefix of a Termius main window on this platform: Windows also requires the
+# package's app/ directory.
+APP_URL = server.TERMIUS_ORIGIN + ("10.4.1.0_x64__test/app/" if server._ORIGIN_RE else "")
+
 
 def run(coro):
     return asyncio.run(coro)

@@ -44,4 +44,4 @@ bypass-selection = true
 cache-keys = [{ file = "pyproject.toml" }, { file = "server.py" }, { file = "server_win.py" }, { file = "bridge.js" }, { file = "native.js" }]
 
 [tool.hatch.build.targets.sdist]
-include = ["server.py", "server_win.py", "bridge.js", "native.js", "README.md", "LICENSE", "requirements*.lock"]
+include = ["server.py", "server_win.py", "bridge.js", "native.js", "README.md", "README.zh-CN.md", "SECURITY.md", "CHANGELOG.md", "LICENSE", "requirements*.lock", "scripts/approval_mode.py"]

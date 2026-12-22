@@ -9,7 +9,7 @@ import pytest
 from websockets.asyncio.server import serve as ws_serve
 
 import server
-from conftest import FakeBridge, FakeTerm, run
+from conftest import APP_URL, FakeBridge, FakeTerm, run
 
 
 class FakeResponse:
@@ -31,7 +31,7 @@ class FakeOpener:
         self.open = open_url
 
 
-def target(n, kind="primary", origin=server.TERMIUS_ORIGIN):
+def target(n, kind="primary", origin=APP_URL):
     return {"url": f"{origin}main.html?type={kind}&id={n}",
             "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/page/{n}"}
 
@@ -188,7 +188,7 @@ def proxied_cdp(monkeypatch):
     def http_pages(connection, request):
         port = state["port"]
         pages = {"/json/version": {"User-Agent": UA.format("9.38.1")},
-                 "/json/list": [{"url": f"{server.TERMIUS_ORIGIN}main.html?type=primary",
+                 "/json/list": [{"url": f"{APP_URL}main.html?type=primary",
                                  "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/1"}]}
         if request.path in pages:
             return connection.respond(200, json.dumps(pages[request.path]))

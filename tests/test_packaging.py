@@ -26,6 +26,8 @@ def test_wheel_maps_the_servers_and_both_renderer_scripts_into_the_package():
     # Exactly the scripts the servers read next to themselves.
     assert server.BRIDGE == ((ROOT / "bridge.js").read_text(encoding="utf-8") + ";\n"
                              + (ROOT / "native.js").read_text(encoding="utf-8"))
+    sdist = PYPROJECT["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    assert "SECURITY.md" in sdist and "scripts/approval_mode.py" in sdist
 
 
 def test_console_entry_point_targets_main():

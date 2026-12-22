@@ -24,6 +24,36 @@
 
 ## Unreleased
 
+- `scripts/approval_mode.py` switches Claude Code and Codex between asking before the
+  nine acting tools (`ask`) and running them without asking (`all-approved`). It also
+  handles the `termius-mcp` Claude Code plugin when enabled in `settings.json`,
+  respects `permissions.deny`, groups added Codex tool tables under `termius`, and
+  skips no-op writes so `.bak-approval-mode` is preserved.
+
+### Security fixes
+
+- The command guard can no longer be passed by typing a command in two pieces, or by
+  ending it in a prompt-like symbol and a space. `before_cursor` now spans soft-wrapped
+  rows so long commands remain checked in both `shell` and `interactive` modes.
+  `run_command` refuses a line that already holds leftover text. In
+  `TERMIUS_RAW_INPUT=interactive` the guard now also applies on a shell prompt line.
+- Private keys stay hidden when the read window or the omitted middle cuts off their
+  `BEGIN` line (via renderer `in_pem` / `tail_in_pem` tracking and prefixed short-tail
+  matching). More secret forms are redacted, including Chinese password labels, and
+  a long hostile line no longer stalls redaction for minutes.
+- Passphrase and Chinese password prompts are recognised.
+- With masking on, `list_hosts` matches an address only in full.
+- A tab title no longer outranks a tab id or name, takes over a short (`>=4` char) id
+  prefix, or stands in for a saved host (even when its label has extra whitespace).
+- The untrusted-output fence carries a new nonce per result, on both tags. SFTP results
+  are cleaned of control and invisible characters and carry a `notice` field.
+  `run_command` redacts secrets in its header line, and `list_hosts` / `list_keychain`
+  clean remote strings.
+- Input with invisible format characters (bidi overrides, zero width) is refused.
+- `sftp_upload` refuses more credential files; shell profiles only when they hold a
+  secret (including generic `*_KEY=` / `*_TOKEN=` and Fish `set -gx` assignments).
+- Windows: the renderer URL must be under the package's `app/` directory.
+
 - Unified cross-platform entry point: `server.py` is now the single server for
   macOS and Windows, switching renderer origin, lock directory, auto-wake,
   process liveness and upload path handling on `sys.platform` automatically, so

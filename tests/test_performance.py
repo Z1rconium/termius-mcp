@@ -7,7 +7,7 @@ import pytest
 from websockets.asyncio.server import serve as ws_serve
 
 import server
-from conftest import FakeBridge, FakeTerm, run
+from conftest import APP_URL, FakeBridge, FakeTerm, run
 from test_multi_window import FakeResponse, UA, target
 
 
@@ -58,7 +58,7 @@ def cdp_server(monkeypatch):
         if request.path == "/json/list":
             stats["list_reqs"] += 1
             targets = [
-                {"url": f"{server.TERMIUS_ORIGIN}main.html?type=primary&id={i}",
+                {"url": f"{APP_URL}main.html?type=primary&id={i}",
                  "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/1"}
                 for i in range(1, stats["windows"] + 1)
             ]

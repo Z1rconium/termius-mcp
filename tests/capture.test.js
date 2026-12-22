@@ -421,3 +421,22 @@ test('waitCapture wakes immediately on write/resize and times out cleanly when q
   assert.equal(resized.resized, true);
   bridge.stopCapture('a', 'wait-1');
 });
+
+test('readCapture reports tail_in_pem when omitted output leaves a private key open', async t => {
+  const terminal = new Terminal({cols: 60, rows: 6, scrollback: 500, allowProposedApi: true});
+  t.after(() => terminal.dispose());
+  const bridge = load(terminal);
+  await write(terminal, '$ ');
+  bridge.startCapture('a', 'pem-cap');
+  await write(terminal, 'cat key');
+  bridge.resetCapture('a', 'pem-cap');
+  const body = Array.from({length: 120}, (_, i) => `b3BlbnNzaC1rZXktdjEAAAAA${String(i).padStart(4, '0')}`);
+  await write(terminal, '\r\n-----BEGIN RSA PRIVATE KEY-----\r\n'
+    + body.join('\r\n') + '\r\n-----END RSA PRIVATE KEY-----\r\n$ ');
+  const r = bridge.readCapture('a', 'pem-cap', null, 5, 20);
+  assert.ok(r.omitted > 0);
+  assert.equal(r.tail_in_pem, true);
+  const all = bridge.readCapture('a', 'pem-cap');
+  assert.equal(all.tail_in_pem, false);
+  bridge.stopCapture('a', 'pem-cap');
+});

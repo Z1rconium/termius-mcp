@@ -7,7 +7,7 @@ import pytest
 from websockets.asyncio.server import serve as ws_serve
 
 import server
-from conftest import run
+from conftest import APP_URL, run
 from test_multi_window import FakeOpener, FakeResponse, UA, target
 
 
@@ -79,15 +79,15 @@ def wake_env(monkeypatch, tmp_path, lockdir):
                 if state["list_polls_after_wake"] >= state["appear_after_polls"]:
                     state["has_primary"] = True
             targets = [
-                {"url": f"{server.TERMIUS_ORIGIN}settings.html?type=preferences&id=2",
+                {"url": f"{APP_URL}settings.html?type=preferences&id=2",
                  "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/2"},
-                {"url": f"{server.TERMIUS_ORIGIN}background.html",
+                {"url": f"{APP_URL}background.html",
                  "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/0"},
             ]
             if state["has_primary"]:
                 pid = state["primary_id"]
                 targets.append({
-                    "url": f"{server.TERMIUS_ORIGIN}main.html?type=primary&id={pid}",
+                    "url": f"{APP_URL}main.html?type=primary&id={pid}",
                     "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/{pid}",
                 })
             return connection.respond(200, json.dumps(targets))

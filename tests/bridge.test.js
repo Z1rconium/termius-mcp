@@ -211,6 +211,59 @@ test('before_cursor ignores text to the right of the cursor', () => {
   assert.equal(kc.read('a').before_cursor, 'me@box % ');
 });
 
+test('before_cursor spans soft-wrapped rows, keeping trailing wrap spaces and dropping wide-char padding', () => {
+  const r1 = text('u@h $ rm ', false);
+  const r2 = row([cell('-'), cell('r'), cell('f'), cell(' '), cell('')], true);
+  const r3 = row([cell('中', 2), cell('', 0), cell(' '), cell('/')], true);
+  const t = fakeTerminal([r1, r2, r3], 2, 4);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });
+  assert.equal(kc.read('a').before_cursor, 'u@h $ rm -rf 中 /');
+  assert.equal(kc.read('a').prompt_line, 'u@h $ rm -rf 中 /');
+});
+
+test('read() tracks unclosed PEM blocks above the viewport and resets on non-PEM output', () => {
+  const rows = [
+    text('-----BEGIN OPENSSH PRIVATE KEY-----'),
+    text('b3BlbnNzaC1rZXktdjEAAAAA0001'),
+    text('b3BlbnNzaC1rZXktdjEAAAAA0002'),
+  ];
+  const t = fakeTerminal(rows, 2, 28);
+  t.buffer.active.baseY = 2;
+  t.buffer.active.cursorY = 0;
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });
+  assert.equal(kc.read('a').in_pem, true);
+
+  // Closed by END before baseY
+  const closed = fakeTerminal([
+    ...rows,
+    text('-----END OPENSSH PRIVATE KEY-----'),
+    text('u@h $ ls'),
+  ], 0, 8);
+  closed.buffer.active.baseY = 4;
+  assert.equal(load({ terminals: { a: closed }, sessions: [SESSION('a')] }).read('a').in_pem, false);
+
+  // head -3 key followed by a shell prompt resets in_pem
+  const head = fakeTerminal([...rows, text('u@h $ ls'), text('out')], 0, 3);
+  head.buffer.active.baseY = 4;
+  assert.equal(load({ terminals: { a: head }, sessions: [SESSION('a')] }).read('a').in_pem, false);
+});
+
+test('scrollback() reports tail_in_pem when the omitted middle cuts through a private key', () => {
+  const body = Array.from({ length: 20 }, (_, i) => text(`b3BlbnNzaC1rZXktdjEAAAAA${String(i).padStart(4, '0')}`));
+  const t = fakeTerminal([
+    text('u@h $ cat key'),
+    text('-----BEGIN OPENSSH PRIVATE KEY-----'),
+    ...body,
+    text('-----END OPENSSH PRIVATE KEY-----'),
+    text('u@h $ '),
+  ]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });
+  assert.equal(kc.scrollback('a', 1, 5).tail_in_pem, true);
+  assert.equal(kc.scrollback('a', 1, 22).tail_in_pem, true);
+  assert.equal(kc.scrollback('a', 1, 23).tail_in_pem, false);
+  assert.equal(kc.scrollback('a', 1, 1).tail_in_pem, false);
+});
+
 // ---- connectHost --------------------------------------------------------------
 let nextLocalId = 1;
 const HOST = (label, extra = {}) => ({ local_id: nextLocalId++, label, address: '10.0.0.' + label.length, ssh_config: { port: 22 }, ...extra });

@@ -136,6 +136,42 @@
     return out;
   };
 
+  // Full logical text before the cursor across soft-wrapped rows. Unlike logical(b, pr, cr),
+  // this keeps real trailing spaces at wrap boundaries and drops wide-char padding cells
+  // against the row that follows them.
+  const beforeCursor = (b, pr, cr, cursorX) => {
+    let out = '';
+    for (let i = pr; i < cr; i++) {
+      const ln = b.getLine(i), next = b.getLine(i + 1);
+      if (!ln) continue;
+      let txt = ln.translateToString(false);
+      const last = next && next.isWrapped && ln.length ? ln.getCell(ln.length - 1) : null;
+      if (last && last.getWidth() === 1 && last.getChars() === ''
+          && next.getCell(0) && next.getCell(0).getWidth() === 2) txt = txt.slice(0, -1);
+      out += txt;
+    }
+    const curRow = b.getLine(cr);
+    return out + (curRow ? curRow.translateToString(false, 0, cursorX) : '');
+  };
+
+  const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?/g;
+  const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+  const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+  const PEM_CONT_RE = /(?:^|[\s:|>+])[A-Za-z0-9+/]{16,}={0,2}\s*$|^\s*(?:(?:\d+\s*[:|\t-]|\+|>[>\s]*|[A-Za-z0-9_.-]+\s*\|)\s*)?(?:[A-Za-z0-9+/]{0,15}={0,2}|(?:Proc-Type|DEK-Info|Comment|Version):[^\n]*)\s*$/;
+  const stepPem = (inPem, raw) => {
+    const s = String(raw || '').replace(ANSI_RE, '');
+    if (PEM_END_RE.test(s)) return false;
+    if (PEM_BEGIN_RE.test(s)) return true;
+    return inPem ? PEM_CONT_RE.test(s) : false;
+  };
+  const pemOpenBefore = (b, startRow) => {
+    if (startRow <= 0) return false;
+    const from = logicalStart(b, Math.max(0, startRow - 400));
+    let inPem = false;
+    for (const line of logical(b, from, startRow)) inPem = stepPem(inPem, line);
+    return inPem;
+  };
+
   const identityOf = cfg => (cfg && cfg.identity) || null;
 
   // Markers move with xterm's bounded scrollback. A disposed marker means earlier
@@ -169,19 +205,22 @@
     return [c.writes, c.resizes, b.length, b.baseY, b.cursorX, b.cursorY,
       c.marker.isDisposed ? -1 : c.marker.line, c.unresolved || ''].join(':');
   };
-  const makeAcc = (head, tail) => {
+  const makeAcc = (head, tail, initialInPem = false) => {
     const capped = head >= 0 && tail >= 0;
     return {
       capped, headLimit: head, tailLimit: tail,
-      headLines: [], tailRing: [], tailCount: 0, allLines: [], pendingBlanks: [],
+      headLines: [], tailRing: [], tailPemRing: [], tailCount: 0, allLines: [], pendingBlanks: [],
+      inPem: !!initialInPem,
       emitted: 0, totalChars: 0,
       h1: 0x811c9dc5, h2: 0x9e3779b9, h3: 0x85ebca6b, h4: 0xc2b2ae35,
     };
   };
   const cloneAcc = a => ({
     capped: a.capped, headLimit: a.headLimit, tailLimit: a.tailLimit,
-    headLines: a.headLines.slice(), tailRing: a.tailRing.slice(), tailCount: a.tailCount,
+    headLines: a.headLines.slice(), tailRing: a.tailRing.slice(),
+    tailPemRing: a.tailPemRing.slice(), tailCount: a.tailCount,
     allLines: a.allLines.slice(), pendingBlanks: a.pendingBlanks.slice(),
+    inPem: a.inPem,
     emitted: a.emitted, totalChars: a.totalChars,
     h1: a.h1, h2: a.h2, h3: a.h3, h4: a.h4,
   });
@@ -205,6 +244,8 @@
     acc.h4 = (h4 ^ 0x517cc1b7) >>> 0;
   };
   const emitAccLine = (acc, raw, trimmed) => {
+    const wasInPem = acc.inPem;
+    acc.inPem = stepPem(acc.inPem, raw);
     mixHash(acc, trimmed);
     acc.emitted++;
     acc.totalChars += trimmed.length;
@@ -215,7 +256,9 @@
     if (acc.headLines.length < acc.headLimit) {
       acc.headLines.push(raw);
     } else if (acc.tailLimit > 0) {
-      acc.tailRing[acc.tailCount % acc.tailLimit] = raw;
+      const slot = acc.tailCount % acc.tailLimit;
+      acc.tailRing[slot] = raw;
+      acc.tailPemRing[slot] = wasInPem;
       acc.tailCount++;
     } else {
       acc.tailCount++;
@@ -264,26 +307,27 @@
   };
   const finalizeAcc = acc => {
     const digest = `${acc.h1}:${acc.h2}:${acc.h3}:${acc.h4}:${acc.emitted}:${acc.totalChars}`;
-    if (!acc.capped) return {lines: acc.allLines, head: acc.allLines.length, omitted: 0, digest};
+    if (!acc.capped) return {lines: acc.allLines, head: acc.allLines.length, omitted: 0, tail_in_pem: false, digest};
     const total = acc.headLines.length + acc.tailCount;
     if (acc.tailCount <= acc.tailLimit) {
-      return {lines: [...acc.headLines, ...acc.tailRing.slice(0, acc.tailCount)], head: total, omitted: 0, digest};
+      return {lines: [...acc.headLines, ...acc.tailRing.slice(0, acc.tailCount)], head: total, omitted: 0, tail_in_pem: false, digest};
     }
     const start = acc.tailCount % acc.tailLimit;
     const tail = acc.tailLimit ? [...acc.tailRing.slice(start), ...acc.tailRing.slice(0, start)] : [];
-    return {lines: [...acc.headLines, ...tail], head: acc.headLines.length, omitted: acc.tailCount - acc.tailLimit, digest};
+    const tail_in_pem = !!(acc.tailLimit && acc.tailPemRing[start]);
+    return {lines: [...acc.headLines, ...tail], head: acc.headLines.length, omitted: acc.tailCount - acc.tailLimit, tail_in_pem, digest};
   };
   const cursorMeta = a => {
     const b = a.terminal.buffer.active;
-    let pr = b.baseY + b.cursorY;
+    const cr = b.baseY + b.cursorY;
+    let pr = cr;
     while (pr > 0 && b.getLine(pr) && b.getLine(pr).isWrapped) pr--;
-    const curRow = b.getLine(b.baseY + b.cursorY);
     return {
       prompt_row: pr,
       prompt_line: logical(b, pr, afterLogicalLine(b, pr))[0] || '',
-      cursor_row: b.baseY + b.cursorY,
+      cursor_row: cr,
       cursor_x: b.cursorX,
-      before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
+      before_cursor: beforeCursor(b, pr, cr, b.cursorX),
       cols: a.terminal.cols,
       buffer_type: (b && b.type) || 'normal',
     };
@@ -301,8 +345,10 @@
   const capLines = (lines, head, tail) => {
     let n = lines.length;
     while (n && !lines[n - 1].trimEnd()) n--;
-    if (!(head >= 0 && tail >= 0) || n <= head + tail) return {lines: lines.slice(0, n), head: n, omitted: 0};
-    return {lines: [...lines.slice(0, head), ...lines.slice(n - tail, n)], head, omitted: n - head - tail};
+    if (!(head >= 0 && tail >= 0) || n <= head + tail) return {lines: lines.slice(0, n), head: n, omitted: 0, tail_in_pem: false};
+    let inPem = false;
+    for (let i = 0; i < n - tail; i++) inPem = stepPem(inPem, lines[i]);
+    return {lines: [...lines.slice(0, head), ...lines.slice(n - tail, n)], head, omitted: n - head - tail, tail_in_pem: inPem};
   };
   const logicalStart = (b, row) => {
     while (row > 0 && b.getLine(row) && b.getLine(row).isWrapped) row--;
@@ -435,10 +481,11 @@
       if (c.unresolved) {
         c.frozen = null;
         const start = logicalStart(b, b.baseY);
-        const acc = makeAcc(head, tail);
+        const in_pem = pemOpenBefore(b, start);
+        const acc = makeAcc(head, tail, in_pem);
         scanLogicalInto(b, start, b.length, acc);
-        const {lines, head: resHead, omitted, digest} = finalizeAcc(acc);
-        return {...meta, lines, head: resHead, omitted, history_lost: false, resized: true,
+        const {lines, head: resHead, omitted, tail_in_pem, digest} = finalizeAcc(acc);
+        return {...meta, lines, head: resHead, omitted, in_pem, tail_in_pem, history_lost: false, resized: true,
           anchor_lost: true, anchor_reason: c.unresolved, sig,
           output_revision: captureRevision(c, digest)};
       }
@@ -472,8 +519,8 @@
         acc = makeAcc(head, tail);
         scanLogicalInto(b, start, b.length, acc);
       }
-      const {lines, head: resHead, omitted, digest} = finalizeAcc(acc);
-      return {...meta, lines, head: resHead, omitted, history_lost: lost, resized: c.resized,
+      const {lines, head: resHead, omitted, tail_in_pem, digest} = finalizeAcc(acc);
+      return {...meta, lines, head: resHead, omitted, in_pem: false, tail_in_pem, history_lost: lost, resized: c.resized,
         anchor_lost: false, sig, output_revision: captureRevision(c, digest)};
     },
 
@@ -589,18 +636,19 @@
       // can return a stale row (even one flagged as wrapped) just past the end, which
       // used to pull the command line into a capture read before any output arrived.
       while (start > 0 && start < b.length && b.getLine(start) && b.getLine(start).isWrapped) start--;
-      let pr = b.baseY + b.cursorY;
+      const cr = b.baseY + b.cursorY;
+      let pr = cr;
       while (pr > 0 && b.getLine(pr) && b.getLine(pr).isWrapped) pr--;
-      // Text on the cursor row up to the cursor. A real shell prompt leaves the cursor
+      // Text on the logical line up to the cursor. A real shell prompt leaves the cursor
       // just after "<symbol> "; a program's progress line ("45%") does not.
-      const curRow = b.getLine(b.baseY + b.cursorY);
       return {
         lines: logical(b, start, b.length),
         prompt_row: pr,
         prompt_line: logical(b, pr, afterLogicalLine(b, pr))[0] || '',
-        cursor_row: b.baseY + b.cursorY,
+        cursor_row: cr,
         cursor_x: b.cursorX,
-        before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
+        before_cursor: beforeCursor(b, pr, cr, b.cursorX),
+        in_pem: pemOpenBefore(b, start),
         cols: a.terminal.cols,
         buffer_type: (b && b.type) || 'normal',
       };
