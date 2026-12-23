@@ -405,18 +405,22 @@ test('waitCapture wakes immediately on write/resize and times out cleanly when q
 
   const t0 = Date.now();
   setTimeout(() => { w('\r\nSECOND\r\n$ '); }, 25);
-  const woken = await bridge.waitCapture('a', 'wait-1', initial.sig, 50, 151, 2000);
+  const signal = await bridge.waitCapture('a', 'wait-1', initial.sig, 2000);
+  assert.equal(signal.changed, true);
+  assert.equal((await bridge.waitCapture('a', 'wait-1', initial.sig, 2000)).changed, true);
+  const woken = bridge.readCapture('a', 'wait-1', initial.sig, 50, 151);
   const elapsed = Date.now() - t0;
   assert.equal(woken.same, undefined);
   assert.ok(elapsed < 500, `expected early wakeup, took ${elapsed}ms`);
   assert.deepEqual(Array.from(woken.lines).map(s => s.trimEnd()), ['FIRST', 'SECOND', '$']);
 
-  const quiet = await bridge.waitCapture('a', 'wait-1', woken.sig, 50, 151, 40);
+  const quiet = await bridge.waitCapture('a', 'wait-1', woken.sig, 40);
   assert.equal(quiet.same, true);
 
   const t1 = Date.now();
   setTimeout(() => terminal.resize(30, 6), 20);
-  const resized = await bridge.waitCapture('a', 'wait-1', woken.sig, 50, 151, 2000);
+  assert.equal((await bridge.waitCapture('a', 'wait-1', woken.sig, 2000)).changed, true);
+  const resized = bridge.readCapture('a', 'wait-1', woken.sig, 50, 151);
   assert.ok(Date.now() - t1 < 500);
   assert.equal(resized.resized, true);
   bridge.stopCapture('a', 'wait-1');
@@ -454,4 +458,47 @@ test('a log line or PGP block inside a private key keeps the window marked in_pe
     await write(terminal, `\r\n-----END ${kind}-----\r\n$ a\r\n$ b\r\n$ `);
     assert.equal(bridge.read('a', 34).in_pem, false);
   }
+});
+
+test('readCapture reports how long the screen has been still', async t => {
+  const terminal = new Terminal({cols: 40, rows: 6, allowProposedApi: true});
+  t.after(() => terminal.dispose());
+  const w = withWriteEvents(terminal);
+  const bridge = load(terminal, {setTimeout, clearTimeout});
+  await w('$ cmd');
+  bridge.startCapture('a', 'idle');
+  await w('\r\nOUT');
+  await new Promise(f => setTimeout(f, 80));
+  const r = bridge.readCapture('a', 'idle', null, 50, 151);
+  assert.ok(r.idle_ms >= 70, `idle_ms ${r.idle_ms}`);
+  bridge.stopCapture('a', 'idle');
+});
+
+test('waitCapture reports a write without any timer firing (hidden window)', async t => {
+  const terminal = new Terminal({cols: 40, rows: 6, allowProposedApi: true});
+  t.after(() => terminal.dispose());
+  const w = withWriteEvents(terminal);
+  const bridge = load(terminal, {setTimeout: () => 1, clearTimeout: () => {}});
+  await w('$ ');
+  bridge.startCapture('a', 'hidden');
+  const r = bridge.readCapture('a', 'hidden', null, 50, 151);
+  const old = bridge.waitCapture('a', 'hidden', r.sig, 1000);
+  const pending = bridge.waitCapture('a', 'hidden', r.sig, 1000);
+  assert.equal((await old).changed, true);          // a new wait ends the previous one
+  await w('x');
+  assert.equal((await pending).changed, true);
+  bridge.stopCapture('a', 'hidden');
+});
+
+test('stopCapture ends a pending wait', async t => {
+  const terminal = new Terminal({cols: 40, rows: 6, allowProposedApi: true});
+  t.after(() => terminal.dispose());
+  const w = withWriteEvents(terminal);
+  const bridge = load(terminal, {setTimeout, clearTimeout});
+  await w('$ ');
+  bridge.startCapture('a', 'stop');
+  const r = bridge.readCapture('a', 'stop', null, 50, 151);
+  const pending = bridge.waitCapture('a', 'stop', r.sig, 5000);
+  bridge.stopCapture('a', 'stop');
+  assert.equal((await pending).changed, true);
 });

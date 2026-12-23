@@ -78,6 +78,7 @@ import uuid
 import weakref
 from pathlib import Path
 
+import anyio
 import websockets
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -151,6 +152,7 @@ NOT_SHELL = re.compile("|".join([
     r"(?:^|\s)>>>$",                              # python
     r"\S[=^!\-'\"(*$]#$|\S[=^!\-'\"(*$]>$",       # psql: "db=#", "db=>", "db-#", "db(#"
     r"^(?:mysql|MariaDB \[.*\])>$|^\s*(?:->|'>|\">|`>|/\*>)$",   # mysql / mariadb
+    r"^(?:cqlsh(?::\S+)?|hive|spark-sql|scala|jshell|ghci|telnet|OpenSSL|influx|gremlin|SQL|iex\(\d+\))>$",
     r"^sqlite>$|^\s*\.\.\.>$",                    # sqlite3
     r"^irb\(.*\):\d+:\d+[>*\"']$|pry\(.*\)[>*]$",  # ruby
     r"^\S+:\d+(?:\[\d+\])?>$",                    # redis-cli "127.0.0.1:6379>"
@@ -180,6 +182,12 @@ _OUTPUT_TAIL_RE = re.compile("|".join([
 ]))
 
 
+# Prompts whose cursor sits right behind the symbol: network devices ("router(config)#",
+# "switch>") and cmd.exe. Only a bare name counts, so "45%" and "building #" do not.
+_NO_SPACE_PROMPT_RE = re.compile(
+    r"^(?:([A-Za-z][\w.-]{1,62})(?:\([\w.-]+\))?[#>]|[A-Za-z]:\\[^<>|]*>)$")
+
+
 def _is_prompt(line: str) -> bool:
     return (bool(line) and not NOT_SHELL.search(line)
             and bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line)))
@@ -200,11 +208,138 @@ def _at_prompt(read: dict) -> bool:
     """Cursor is parked right after a prompt: the cursor row's text up to the cursor ends
     in a space, is the end of the (trimmed) prompt line, and that line looks like a prompt.
     Output such as "Downloading... 45%" fails: no space after the symbol."""
-    line = ANSI.sub("", read["prompt_line"]).rstrip()
+    line = _prompt_line(read)
     before = ANSI.sub("", read.get("before_cursor", ""))
+    if before == line and _NO_SPACE_PROMPT_RE.match(line) and not NOT_SHELL.search(line):
+        return True
     return (_is_prompt(line) and not _OUTPUT_TAIL_RE.search(line) and before.endswith(" ")
             and bool(before.strip()) and line.endswith(before.rstrip())
             and not _typed_after_prompt(line))
+
+
+# Prompts that say by themselves that they belong to a shell.
+_SHELL_PROMPT_RE = re.compile("|".join([
+    r"^(?:\([^()]*\)\s*)?\[?[\w.-]+@[\w.-]+.*[$#%>❯]$",    # user@host
+    r"^(?:ba|z|da|k)?sh-[\d.]+[$#]$",
+    r"^[$#%❯]$",
+    r"^PS .*>$|^[A-Za-z]:\\[^<>|]*>$",
+    r"^(?:~|/)\S* ?[$#%>❯]$",                              # path only
+]))
+_USER_HOST_RE = re.compile(r"^\[?([\w.-]+@[\w.-]+)")
+_CD_RE = re.compile(r"(?:^|[;&|(]\s*)(?:cd|pushd|popd|z)(?:\s|$)")
+MIN_GLUED_PROMPT = 3    # a shorter prompt ("$") at the end of a line proves nothing
+
+
+def _cells(text: str) -> int:
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+               for c in text)
+
+
+def _prompt_line(read: dict) -> str:
+    """The cursor's line, without a right-hand prompt (zsh RPROMPT): text behind a gap that
+    ends at the right edge of the terminal, while nothing is typed after the prompt."""
+    raw = ANSI.sub("", read.get("prompt_line", ""))
+    line, before = raw.rstrip(), ANSI.sub("", read.get("before_cursor", ""))
+    rest, cols = line[len(before):], read.get("cols") or 0
+    if (cols and rest.startswith("  ") and before.endswith(" ") and line.startswith(before)
+            and _cells(line) in (cols - 1, cols)
+            and _is_prompt(before.rstrip()) and not _typed_after_prompt(before.rstrip())):
+        return before.rstrip()
+    return line
+
+
+def _glued_prompt(read: dict, base: str) -> bool:
+    """The cursor sits after the prompt `base`, printed right behind output that did not
+    end in a newline ('{"ok":true}u@h:~$ ')."""
+    line, before = _prompt_line(read), ANSI.sub("", read.get("before_cursor", ""))
+    end = base if _NO_SPACE_PROMPT_RE.match(base) and not before.endswith(" ") else base + " "
+    return (len(base) >= MIN_GLUED_PROMPT and line != base and line.endswith(base)
+            and before.endswith(end) and before.rstrip() == line)
+
+
+def _program_prompt(read: dict) -> bool:
+    """The cursor sits after the prompt of a REPL, or of a shell waiting for the rest of an
+    unfinished line (open quote, heredoc)."""
+    line, before = _prompt_line(read), ANSI.sub("", read.get("before_cursor", ""))
+    return bool(line and before.endswith(" ") and before.rstrip() == line and NOT_SHELL.search(line))
+
+
+# "cmd &": its later output can land behind the prompt that is already back.
+_BACKGROUND_RE = re.compile(r"(?<![&>|<])&(?![&>\d])")
+
+
+def _prompt_overwritten(read: dict, lines: list[str], base: str) -> bool:
+    before = ANSI.sub("", read.get("before_cursor", ""))
+    return (len(base) >= MIN_GLUED_PROMPT and not before.strip() and not _prompt_line(read)
+            and any(x.startswith(base) for x in [y for y in lines if y.strip()][-20:]))
+
+
+def _prompt_kind(line: str, base: str, command: str = "") -> str:
+    """How a prompt-looking line relates to the prompt the command was typed at.
+
+    same    - that prompt, or the same user@host (another directory); no output in it
+    glued   - that prompt behind output without a final newline
+    shell   - another prompt that is recognisably a shell's; may hold output in front
+    unknown - a program's own prompt, as far as anyone can tell"""
+    if line == base:
+        return "same"
+    user, base_user = _USER_HOST_RE.match(line), _USER_HOST_RE.match(base)
+    if len(base) >= MIN_GLUED_PROMPT and line.endswith(base):
+        return "glued"
+    if user and base_user and user.group(1) == base_user.group(1) and line[-1:] == base[-1:]:
+        return "same"
+    device, base_device = _NO_SPACE_PROMPT_RE.match(line), _NO_SPACE_PROMPT_RE.match(base)
+    if device and base_device and device.group(1) and device.group(1) == base_device.group(1):
+        return "same"           # "router>" -> "router#" -> "router(config)#"
+    if _SHELL_PROMPT_RE.match(line) or PROMPT_OMZ.match(line):
+        return "shell"
+    if base and line.endswith(base) and not line[:-len(base)].endswith(" "):
+        return "shell"          # "foo$": most likely output glued to a bare "$" prompt
+    # A custom prompt ("proj $") whose directory or git part changed.
+    if line[-1:] == base[-1:] and (os.path.commonprefix([line, base])[2:].strip()
+                                   or _CD_RE.search(command)):
+        return "shell"
+    return "unknown"
+
+
+# Tab id -> the last prompt a command was typed at. A later prompt of another kind may be a
+# program's question: text typed there would answer it instead of running.
+_TRUSTED_PROMPTS: dict[str, str] = {}
+
+
+def _require_trusted_prompt(tab_id: str, line: str) -> None:
+    base = _TRUSTED_PROMPTS.get(tab_id)
+    # base.endswith: the trusted line had output glued in front of the prompt.
+    if base is not None and not base.endswith(line) and _prompt_kind(line, base) == "unknown":
+        raise RuntimeError(
+            "the prompt is not the shell prompt the previous command started from, so a program "
+            "may be asking for input; nothing was sent. Check with read_terminal. If it is a "
+            "shell, use run_command with accept_prompt=true.")
+
+
+def _check_history_expansion(command: str) -> None:
+    """Interactive bash and zsh replace "!x" with an earlier command before running the line,
+    also inside double quotes, so what runs is not what was sent (or checked)."""
+    quote, i = "", 0
+    bad = command.startswith("^")           # ^old^new reruns the previous command, edited
+    while i < len(command) and not bad:
+        c, nxt = command[i], command[i + 1:i + 2]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif c == '"':
+            quote = "" if quote else '"'
+        elif c == "'" and not quote:
+            quote = "'"
+        elif c == "!" and nxt and nxt not in " \t=":
+            prev = command[:i]
+            bad = not (prev.endswith("${") or (prev.endswith("$") and not re.match(r"[\w!\"?^-]", nxt)))
+        i += 1
+    if bad:
+        raise ValueError(
+            "command contains shell history expansion ('!' or a leading '^'), which would run "
+            "something other than this text; nothing was sent. Put a literal '!' in single quotes.")
 
 
 def _at_shell_line(read: dict) -> tuple[bool, str, str]:
@@ -244,7 +379,11 @@ def _awaits_input(read: dict, tail: str) -> bool:
     the cursor sits at its end. A line such as "Results:" followed by a newline leaves the
     cursor on the next row: the program is still working, not asking. Still a heuristic."""
     before = ANSI.sub("", read.get("before_cursor", "")).rstrip()
-    return bool(before) and before.endswith((":", "?", "]")) and tail.endswith(before)
+    return bool(before) and tail.endswith(before) and (
+        before.endswith((":", "?", "]", "(END)")) or bool(_PAGER_RE.search(before)))
+
+
+_PAGER_RE = re.compile(r"(?i)-\s*more\s*-+(?:\s*\(.{0,40}\))?>?$")     # "--More--(12%)"
 MAX_LINES = 200
 # run_command transfers only what _cap will show: the first MAX_LINES//4 lines and the
 # rest of MAX_LINES from the end, plus one for the fresh prompt that is dropped.
@@ -253,6 +392,18 @@ CAPTURE_TAIL = MAX_LINES - CAPTURE_HEAD + 1
 # A command counts as done once the screen has been unchanged this long with the cursor
 # after a prompt, and as asking once unchanged this long on a question.
 PROMPT_QUIET = 1.0
+# Shorter when the line is exactly the prompt the command was typed at, or that user@host.
+SAME_PROMPT_QUIET = 0.3
+# The same for a prompt that is not recognisably a shell's ("Select item # ").
+UNKNOWN_PROMPT_QUIET = 3.0
+# How long run_command keeps waiting for a full-screen program to give the screen back.
+ALTERNATE_WAIT = 3.0
+# How long a typed command may take to show up on screen.
+ECHO_WAIT = 5.0
+# Seconds between reads of a screen: after a pause in the output, while it keeps changing,
+# and when a read is large or slow.
+READ_PAUSE, READ_BUSY, READ_HEAVY = 0.06, 0.25, 0.5
+HEAVY_CHARS, HEAVY_SECONDS = 65536, 0.03
 INPUT_QUIET = 2.0
 
 
@@ -316,7 +467,7 @@ debugging port. Each input lands in a real shell on the user's machine or a remo
 - connect_host: call with dry_run=true first. Password and host-key prompts are for
   the user; read_terminal and ask them.
 - run_command's "prompt-observed" is a heuristic; the exit code is unknown. After a
-  timeout, waiting-for-input, or any "do not retry" note, inspect with read_terminal
+  timeout, waiting-for-input, prompt-changed, or any "do not retry" note, inspect with read_terminal
   instead of running the command again.
 - history-lost or output-boundary-unknown means the output may be incomplete; check
   with read_terminal(scrollback=true) before relying on it.
@@ -781,12 +932,20 @@ _REDACT_RULES: tuple[tuple[re.Pattern, str], ...] = (
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 # A line that can be part of a key body: base64 (also behind a quote, diff, or log prefix),
 # the short last line, a blank line or an armor header.
+# Matched against the stripped line, and written so that no two repeats can share the same
+# characters: a remote host can print a line that would otherwise stall this for minutes.
 _PEM_BODY_RE = re.compile(
-    r"(?:^|[\s:|>+])[A-Za-z0-9+/]{16,}={0,2}\s*$"
-    r"|^\s*(?:(?:\d+\s*[:|\t-]|\+|>[>\s]*|[A-Za-z0-9_.-]+\s*\|)\s*)?"
+    r"(?:^|[\s:|>]|(?<![A-Za-z0-9+/])[A-Za-z0-9/]*\+)[A-Za-z0-9+/]{16,}={0,2}$"
+    r"|^(?:(?:\d+\s*[:|\t-]|\+|[A-Za-z0-9_.-]+\s*\|)\s*|>[>\s]*)?"
     r"(?:[A-Za-z0-9+/]{0,15}={0,2}|=[A-Za-z0-9+/]{4}"
-    r"|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*)\s*$"
+    r"|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*)$"
 )
+
+
+def _pem_body(line: str) -> bool:
+    return bool(_PEM_BODY_RE.search(line.strip()))
+
+
 _PEM_PLAIN_CONT_RE = re.compile(
     r"^[A-Za-z0-9+/]{0,76}={0,2}\s*$|^=[A-Za-z0-9+/]{4}\s*$"
     r"|^(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*$"
@@ -824,7 +983,7 @@ def _redact_leading_pem(text: str) -> str:
         if _PEM_END_RE.search(line):
             cut = i + 1
             break
-        if _PEM_BODY_RE.search(line):
+        if _pem_body(line):
             cut, gap = i + 1, 0
             continue
         gap += 1                    # a log line printed into the middle of the key
@@ -848,7 +1007,7 @@ def _redact_headless_keys(text: str) -> str:
             pre_re = _prefix_re(line[:m.start()])
             while out:
                 prev = out[-1]
-                if _PEM_BODY_RE.search(prev):
+                if _pem_body(prev):
                     out.pop()
                     continue
                 if pre_re is not None and (pm := pre_re.match(prev)) \
@@ -861,14 +1020,24 @@ def _redact_headless_keys(text: str) -> str:
             out.append(line)
     return "\n".join(out)
 
+# An interpreter that may run what is piped into it. Not one that is given its program and
+# only reads data ("python3 -m json.tool", "perl -ne 'print'"), unless that program could
+# itself execute the data.
+_INTERPRETER_RUNS_STDIN = (
+    r"(?:python[\d.]*|perl|ruby)\b"
+    r"(?!(?:\s+-[BEIsSu]+)*\s+(?:-m\s+(?:json\.tool|base64|gzip)\b|-[A-Za-z]*[ce]\b|[\w./~-]+\.(?:py|pl|rb)\b)"
+    r"(?![^\n]*(?:\b(?:exec|eval|compile|system|popen|spawn\w*|subprocess|pty|importlib|__import__"
+    r"|runpy|qx)\b|\bos\s*[.,]|\bimport\s+os\b|/dev/(?:stdin|fd)|`)))"
+)
 _DANGEROUS_COMMAND_RULES: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
      "remote script piped to shell"),
-    (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:python3?|perl|ruby)\b"),
+    (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?" + _INTERPRETER_RUNS_STDIN),
      "remote script piped to interpreter"),
     (re.compile(r"(?i)\b(?:ba|z|da|k)?sh\b[^\n;|&]*(?:-c\s+[\"']?\$\([^)]*\b(?:curl|wget|fetch)\b|<\(\s*(?:curl|wget|fetch)\b)"),
      "remote command substitution executed by shell"),
-    (re.compile(r"(?i)\b(?:base64\s+(?:-d|--decode)|xxd\s+-r)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python3?|perl|ruby)\b"),
+    (re.compile(r"(?i)\b(?:base64\s+(?:-d|--decode)|xxd\s+-r)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh\b|"
+                + _INTERPRETER_RUNS_STDIN + ")"),
      "encoded payload piped to shell/interpreter"),
     (re.compile(r"/dev/(?:tcp|udp)/"), "reverse shell redirection"),
     (re.compile(r"(?i)\b(?:nc|ncat|netcat)\b[^\n;|&]*\s(?:-[A-Za-z]*[ec]\b|--exec\b)"),
@@ -888,11 +1057,14 @@ _DANGEROUS_COMMAND_RULES: tuple[tuple[re.Pattern, str], ...] = (
         r"|/(?:\.?/)*(?:home|Users)/+[^/\s;&|)`\"'*]+(?:/+\*?)?)[\"']?"    # one user's home
         r"(?=\s|$|[;&|)`])"
     ), "recursive deletion of root or system/home directory"),
-    (re.compile(r"(?i)\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\b"), "filesystem format/wipe"),
+    # Not when the command only looks the word up ("which mkfs.ext4", "man wipefs").
+    (re.compile(r"(?i)(?:^|[;&|(`\n])(?!\s*(?:sudo\s+)?(?:which|whatis|whereis|type|command\s+-v|apropos"
+                r"|man\s+(?!-)|info|e?grep|ls|cat|tldr)\b)[^\n;&|(`]*\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\b"), "filesystem format/wipe"),
     (re.compile(r"(?i)\bdd\b[^\n;|&]*\bof=/dev/(?:sd|vd|nvme|hd|xvd|disk|mmcblk)"),
      "raw disk overwrite"),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}"), "fork bomb"),
-    (re.compile(r"(?i)(?:>>?|\btee\b)[^\n;|&]*(?:authorized_keys|/etc/sudoers\b)"),
+    (re.compile(r"(?i)(?:>>?\|?\s*(?:\"[^\"\n]*|'[^'\n]*|[^\s;|&]*)|\btee\b[^\n;|&]*)"
+                r"(?:authorized_keys|/etc/sudoers\b)"),
      "modification of authorized_keys or sudoers"),
     (re.compile(r"(?i)\b(?:cat|head|tail|less|more|grep|awk|sed|strings|base64|curl|scp)\b[^\n;|&]*/etc/g?shadow\b"),
      "reading /etc/shadow or /etc/gshadow"),
@@ -1047,7 +1219,8 @@ def _raw_input_mode() -> str:
     )
 
 
-def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_text: str = "") -> None:
+def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_text: str = "",
+                     tab_id: str = "") -> None:
     if is_key and key_name == "ctrl-c":
         return
     mode = _raw_input_mode()
@@ -1072,6 +1245,9 @@ def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_te
     if before.get("buffer_type") == "alternate":
         return                      # interactive mode: a full-screen program, not a shell
     ok, head, tail = _at_shell_line(before)
+    base, line = _TRUSTED_PROMPTS.get(tab_id, ""), _prompt_line(before)
+    if not ok and _NO_SPACE_PROMPT_RE.match(base) and line.startswith(base):
+        ok, head, tail = True, line[len(base):], ""      # "router#show ver"
     if not ok:
         if mode == "interactive":
             return                  # a REPL or a question, not a shell command line
@@ -1079,11 +1255,15 @@ def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_te
             "terminal is not at a shell prompt (running program, REPL, or interactive "
             "confirmation); raw input refused. Ask the user or set TERMIUS_RAW_INPUT=interactive."
         )
+    if mode != "interactive" and _at_prompt(before):
+        _require_trusted_prompt(tab_id, _prompt_line(before))
     # The command guard applies on a shell line in every raw-input mode.
     if not is_key:
+        _check_history_expansion(head + typed_text + tail)
         _check_command_safety(head + typed_text + tail)     # typed text goes at the cursor
         _check_command_safety(typed_text)
     elif key_name == "enter":
+        _check_history_expansion(head + tail)
         _check_command_safety(head + tail)
 
 
@@ -1851,7 +2031,7 @@ async def send_text(text: str, session: str | None = None) -> str:
         async with _tab_lock(s):
             _require_claim(s)
             before = await p.call("read", s["id"])
-            _guard_raw_input(before, is_key=False, typed_text=text)
+            _guard_raw_input(before, is_key=False, typed_text=text, tab_id=s["id"])
             await p.call("input", s["id"], text)
             await asyncio.sleep(0.3)
             data = await p.call("read", s["id"])
@@ -1879,7 +2059,7 @@ async def send_key(key: str, session: str | None = None) -> str:
             _require_claim(s)
             if key_norm != "ctrl-c":
                 before = await p.call("read", s["id"])
-                _guard_raw_input(before, is_key=True, key_name=key_norm)
+                _guard_raw_input(before, is_key=True, key_name=key_norm, tab_id=s["id"])
             await p.call("input", s["id"], seq)
             await asyncio.sleep(0.4)
             data = await p.call("read", s["id"])
@@ -1896,40 +2076,72 @@ def _validate_text(text: str) -> None:
                          "as it runs): " + ", ".join(sorted(f"U+{ord(c):04X}" for c in hidden)))
 
 
-async def _run_locked(p: Page, s: dict, command: str, timeout: int):
+async def _run_locked(p: Page, s: dict, command: str, timeout: int, accept_prompt: bool = False):
     if not s["connected"]:
         raise RuntimeError(f"session {_clean_title(s['name'])} is disconnected")
     before = await p.call("read", s["id"])
-    prompt = ANSI.sub("", before["prompt_line"]).rstrip()
     # The cursor line must BE an idle shell prompt, or typing now would queue keystrokes
     # into a running program's stdin for the shell to execute later. Two layers, since the
     # line alone cannot tell a prompt from program output that happens to end in "%":
     #   1. the cursor sits right after "<prompt symbol> " with nothing to its right;
     #   2. the screen does not change over SETTLE seconds (a live progress bar does).
-    if not _at_prompt(before):
+    base = _TRUSTED_PROMPTS.get(s["id"], "")
+    if not _at_prompt(before) and not _glued_prompt(before, base):
+        if _prompt_overwritten(before, before["lines"], base):
+            raise RuntimeError("output was printed over the shell prompt, probably by a background "
+                               "job; nothing was sent. Check with read_terminal; if nothing is "
+                               "running in the foreground, send_key('ctrl-c') brings a fresh prompt.")
         raise RuntimeError("cursor is not at a shell prompt (a command is still running, "
                            "or text is already typed). Check with read_terminal; use "
                            "send_key('ctrl-c') to interrupt or ctrl-u to clear the line.")
     await asyncio.sleep(SETTLE)
     again = await p.call("read", s["id"])
     if again["lines"] != before["lines"] or again["cursor_row"] != before["cursor_row"] \
-            or not _at_prompt(again):
+            or not (_at_prompt(again) or _glued_prompt(again, base)):
         raise RuntimeError("the screen is still changing, so something is still running "
                            "in this tab; nothing was sent. Check with read_terminal.")
+    prompt = _prompt_line(again)
+    if not accept_prompt:
+        _require_trusted_prompt(s["id"], prompt)
+    if base and prompt.endswith(base):
+        prompt = base               # the rest is the previous command's last output
+    _TRUSTED_PROMPTS[s["id"]] = prompt
     token = uuid.uuid4().hex
     # Capability check is before any input; this also anchors the terminal object.
     await p.call("startCapture", s["id"], token)
     try:
-        return await _run_captured(p, s, command, timeout, token, again)
+        return await _run_captured(p, s, command, timeout, token, again, prompt)
     except Exception as exc:
         raise RuntimeError("terminal input may have been delivered; inspect the session and "
                            f"do not automatically retry. {type(exc).__name__}: {exc}") from exc
     finally:
-        with contextlib.suppress(Exception):
-            await p.call("stopCapture", s["id"], token)
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            await asyncio.wait_for(p.call("stopCapture", s["id"], token), 5)
 
 
-async def _run_captured(p: Page, s: dict, command: str, timeout: int, token: str, again: dict):
+async def _type_command(p: Page, s: dict, command: str, start: int, view, again: dict) -> None:
+    """Type the command without Enter and wait until its echo has settled on screen."""
+    await p.call("input", s["id"], command)
+    typed_at = view(again)
+    echo_end, prev = None, None
+    deadline = asyncio.get_running_loop().time() + ECHO_WAIT
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.1)
+        cur = await p.call("read", s["id"], start)
+        if view(cur) == typed_at:
+            continue
+        if prev is not None and cur["lines"] == prev["lines"] \
+                and cur["cursor_row"] == prev["cursor_row"]:
+            echo_end = cur["cursor_row"]
+            break
+        prev = cur
+    if echo_end is None:
+        await p.call("input", s["id"], "\x15")      # ctrl-u: leave the line empty
+        raise RuntimeError("typed command never settled on screen; line cleared, nothing ran")
+
+
+async def _run_captured(p: Page, s: dict, command: str, timeout: int, token: str, again: dict,
+                        prompt: str):
     start = again["prompt_row"]
     # Type first, Enter later. The echo's last row is wherever the cursor sits
     # once typing settles; output starts on the row after it. Counting rows from
@@ -1943,23 +2155,14 @@ async def _run_captured(p: Page, s: dict, command: str, timeout: int, token: str
     def view(r: dict) -> tuple:
         return r["cursor_row"], r["cursor_x"], r["prompt_line"], r.get("before_cursor")
 
-    await p.call("input", s["id"], command)
-    typed_at = view(again)
-    echo_end, prev = None, None
-    for _ in range(20):
-        await asyncio.sleep(0.1)
-        cur = await p.call("read", s["id"], start)
-        if view(cur) == typed_at:
-            continue
-        if prev is not None and cur["lines"] == prev["lines"] \
-                and cur["cursor_row"] == prev["cursor_row"]:
-            echo_end = cur["cursor_row"]
-            break
-        prev = cur
-    if echo_end is None:
-        await p.call("input", s["id"], "\x15")      # ctrl-u: leave the line empty
-        raise RuntimeError("typed command never settled on screen; line cleared, nothing ran")
-    await p.call("resetCapture", s["id"], token)
+    try:
+        await _type_command(p, s, command, start, view, again)
+        await p.call("resetCapture", s["id"], token)
+    except asyncio.CancelledError:
+        # The caller gave up before Enter: do not leave the text on the prompt.
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            await asyncio.wait_for(p.call("input", s["id"], "\x15"), 2)
+        raise
     await p.call("input", s["id"], "\r")
     status, last, data, sig, previous = "timeout", None, None, None, None
     lost = {"history": False, "resized": False, "anchor": False}
@@ -1968,32 +2171,72 @@ async def _run_captured(p: Page, s: dict, command: str, timeout: int, token: str
     deadline = started + timeout
     changed_at = started
     supports_wait = bool(getattr(p, "supports_wait", False))
+    # (quiet seconds, status) pairs that the latest screen can end with.
+    goals: list[tuple[float, str]] = []
+    alternate_since: float | None = None
+    pace = 0.0
+
+    async def read(known) -> dict:
+        nonlocal pace
+        began = loop.time()
+        got = await p.call("readCapture", s["id"], token, known, CAPTURE_HEAD, CAPTURE_TAIL)
+        if not got.get("same"):
+            heavy = (loop.time() - began > HEAVY_SECONDS
+                     or sum(map(len, got["lines"])) > HEAVY_CHARS)
+            busy = (got.get("idle_ms") or 0) < READ_PAUSE * 1000
+            pace = READ_HEAVY if heavy else READ_BUSY if busy else READ_PAUSE
+        return got
+
+    async def next_change(limit: float) -> dict:
+        """Wait up to `limit` seconds for the screen to change, then read it."""
+        end = loop.time() + limit
+        await asyncio.sleep(min(pace, limit))
+        if (left := end - loop.time()) > 0:
+            with contextlib.suppress(TimeoutError):
+                got = await asyncio.wait_for(p.call(
+                    "waitCapture", s["id"], token, sig, math.ceil(left * 1000)), left)
+                if got.get("changed"):          # let a burst of output finish first
+                    await asyncio.sleep(READ_PAUSE)
+        return await read(sig)
+
+    async def full_screen(exc: Exception) -> bool:
+        """A pager or editor took the screen: wait a little, it may give it back."""
+        nonlocal alternate_since
+        if "alternate screen active" not in str(exc):
+            return False
+        alternate_since = alternate_since or loop.time()
+        if loop.time() - alternate_since >= ALTERNATE_WAIT:
+            return False
+        await asyncio.sleep(min(0.25, max(0.0, deadline - loop.time())))
+        return True
+
     while (now := loop.time()) < deadline:
         if supports_wait and sig is not None:
             slice_wait = min(2.0, deadline - now)
-            if previous is not None:
-                for quiet in (PROMPT_QUIET, INPUT_QUIET):
-                    if 0 < changed_at + quiet - now < slice_wait:
-                        slice_wait = changed_at + quiet - now
-            wait_ms = max(1, math.ceil(slice_wait * 1000) + 2)
+            for need, _ in goals:
+                if 0 < changed_at + need - now < slice_wait:
+                    slice_wait = changed_at + need - now
             try:
-                fresh = await p.call("waitCapture", s["id"], token, sig, CAPTURE_HEAD, CAPTURE_TAIL, wait_ms)
+                fresh = await next_change(slice_wait + 0.002)
             except Exception as exc:
+                if await full_screen(exc):
+                    continue
                 return "observation-lost", last, lost, str(exc)
         else:
             # Poll every 0.1 s at first (most commands finish quickly), then every 0.25 s,
-            # and wake exactly when a quiet window would close. The windows themselves are
-            # the same as before: a screen unchanged for PROMPT_QUIET / INPUT_QUIET seconds.
+            # and wake exactly when a quiet window would close.
             wait = 0.1 if now - started < 1.0 else 0.25
-            if previous is not None:
-                for quiet in (PROMPT_QUIET, INPUT_QUIET):
-                    if 0 < changed_at + quiet - now < wait:
-                        wait = changed_at + quiet - now
+            for need, _ in goals:
+                if 0 < changed_at + need - now < wait:
+                    wait = changed_at + need - now
             await asyncio.sleep(min(wait, deadline - now))
             try:
-                fresh = await p.call("readCapture", s["id"], token, sig, CAPTURE_HEAD, CAPTURE_TAIL)
+                fresh = await read(sig)
             except Exception as exc:
+                if await full_screen(exc):
+                    continue
                 return "observation-lost", last, lost, str(exc)
+        alternate_since = None
         if fresh.get("same"):
             signature = previous    # no write, resize or cursor move since the last full read
         else:
@@ -2020,51 +2263,92 @@ async def _run_captured(p: Page, s: dict, command: str, timeout: int, token: str
                               if data.get("anchor_lost") else False)
         now = loop.time()
         if signature != previous:
-            changed_at, previous = now, signature
+            # The renderer holds back reads of a busy screen, and says how long ago the last
+            # write was: the screen has been still since then, not since this read.
+            idle = max(0.0, float(data.get("idle_ms") or 0) / 1000)
+            changed_at, previous = max(changed_at, now - idle), signature
+            goals, tail = [], last["lines"][-1] if last["lines"] else ""
+            if tail and tail == ANSI.sub("", data["prompt_line"]).rstrip():
+                tail = last["lines"][-1] = _prompt_line(data)       # without a right-hand prompt
+            if tail and tail == _prompt_line(data) and (_at_prompt(data) or _glued_prompt(data, prompt)):
+                kind = _prompt_kind(tail, prompt, command)
+                if kind == "unknown":
+                    goals.append((UNKNOWN_PROMPT_QUIET, "prompt-changed"))
+                else:
+                    sure = kind == "same" and len(prompt) >= MIN_GLUED_PROMPT
+                    goals.append((SAME_PROMPT_QUIET if sure else PROMPT_QUIET, "prompt-observed"))
+            if _program_prompt(data) or _awaits_input(data, tail):
+                goals.append((INPUT_QUIET, "waiting-for-input"))
+            if _BACKGROUND_RE.search(command) and _prompt_overwritten(data, last["lines"], prompt):
+                goals.append((UNKNOWN_PROMPT_QUIET, "prompt-overwritten"))
         quiet = now - changed_at
-        cur = last["lines"]
-        tail = cur[-1] if cur else ""
-        # A prompt-looking last line only counts when the cursor really sits after a
-        # prompt: "Downloading... 45%" stays on screen unchanged for seconds while the
-        # program is still running, and used to be reported as done.
-        if (cur and tail == ANSI.sub("", data["prompt_line"]).rstrip() and _at_prompt(data)
-                and quiet >= PROMPT_QUIET):
-            status = "prompt-observed"
-            break
-        if quiet >= INPUT_QUIET and _awaits_input(data, tail):
-            status = "waiting-for-input"
-            break
+        status = next((name for need, name in goals if quiet >= need), "timeout")
+        if status == "timeout":
+            continue
+        if status in ("prompt-observed", "prompt-changed"):
+            # A prompt-looking last line only counts when the cursor really sits after a
+            # prompt: "Downloading... 45%" stays on screen unchanged for seconds while the
+            # program is still running. Only a line known to be nothing but the prompt is
+            # dropped: output without a final newline shares its line with the next prompt.
+            cur = last["lines"]
+            if kind == "glued":
+                last["lines"] = cur[:-1] + [tail[:-len(prompt)]]
+            elif kind == "same":
+                last["lines"] = cur[:-1]
+                last["head"] = min(last["head"], len(last["lines"]))
+            elif kind == "shell" and not tail.endswith(prompt):
+                _TRUSTED_PROMPTS[s["id"]] = tail
+            last["new_prompt"] = kind in ("shell", "unknown")
+        break
 
     return status, last, lost, None
 
 
 @mcp.tool(annotations=EXEC)
-async def run_command(command: str, session: str | None = None, timeout: int = 30) -> str:
+async def run_command(command: str, session: str | None = None, timeout: int = 30,
+                      accept_prompt: bool = False) -> str:
     """EXECUTE a shell command on the remote host in the open Termius session, wait for
     the prompt to return, and return only the command's output (echo and prompt removed).
     If it is still running or waiting for input at `timeout`, returns what it has so far
     with a status line; use read_terminal / send_key('ctrl-c') to follow up.
+    Status prompt-changed: the last line looks like a prompt, but not like the shell's; a
+    program may be asking. The next command is then refused until the shell prompt is back;
+    accept_prompt=true overrides that, only after read_terminal shows it is a shell.
+    A '!' that the shell would expand from its history is refused: single-quote it.
     The tab must be claimed by this session first (claim_terminal)."""
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines)")
     _validate_text(command)
+    _check_history_expansion(command)
     _check_command_safety(command)
     timeout = max(1, min(timeout, 600))
     async with Page() as p:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
-            status, last, lost, error = await _run_locked(p, s, command, timeout)
+            status, last, lost, error = await _run_locked(p, s, command, timeout,
+                                                          accept_prompt)
             _touch_claim(s)        # a long command must not leave the claim looking idle
 
     captured = last or {"lines": [], "head": 0, "omitted": 0}
     body, head = list(captured["lines"]), captured["head"]
-    if status == "prompt-observed" and body:
-        body = body[:-1]            # drop the fresh prompt
-        head = min(head, len(body))
     header = f"[{_clean_title(s['name'])}] $ {_redact_secrets(command)}"
     if status == "prompt-observed":
         header += "\n[status: prompt-observed — heuristic only; exit code unknown]"
+        if captured.get("new_prompt"):
+            header += ("\n[new prompt: the last line is the new prompt; output without a final "
+                       "newline may precede it on that line]")
+    elif status == "prompt-overwritten":
+        header += ("\n[status: prompt-overwritten — the shell prompt came back, then background output "
+                   "was printed over it. Check with read_terminal; if nothing is running in the "
+                   "foreground, send_key('ctrl-c') brings a fresh prompt]")
+    elif status == "waiting-for-input" and body and NOT_SHELL.search(body[-1]):
+        header += ("\n[status: waiting-for-input — at the prompt of a program, or of a shell waiting "
+                   "for the rest of an unfinished line (such as an open quote); "
+                   "send_key('ctrl-c') leaves the latter]")
+    elif status == "prompt-changed":
+        header += ("\n[status: prompt-changed — the last line may be a program asking for input; "
+                   "the command has NOT necessarily finished]")
     else:
         header += f"\n[status: {status} — the command has NOT necessarily finished]"
     if lost["history"]:

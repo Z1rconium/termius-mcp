@@ -24,6 +24,29 @@
 
 ## Unreleased
 
+- The command guard no longer blocks `curl ... | python3 -m json.tool`, `which mkfs.ext4`
+  or reading `authorized_keys` next to an unrelated redirection.
+- `run_command` works at prompts without a trailing space (`router#`, `C:\Users>`) and
+  with a right-hand zsh prompt.
+- `run_command` returns after about 2 s, not at the timeout, when a REPL, a pager or an
+  unfinished shell line is waiting; and reports `prompt-overwritten` when background
+  output lands behind the prompt.
+- A program that uses the full screen briefly no longer ends the observation.
+- Cancelling `run_command` before Enter clears the typed text. Links with up to about 5 s
+  of echo delay are supported.
+- `run_command` returns about 0.7 s sooner when the prompt it was typed at comes back.
+- Reads of a screen that keeps changing are paced (at most about 4 per second, 2 per
+  second when a read is large or slow) instead of one read per write. The timing runs in
+  the server, because Chromium slows page timers down while the Termius window is hidden.
+- The private key line check takes linear time; a long crafted line could stall the
+  server or the Termius window.
+- `run_command` no longer drops output that does not end in a newline (`cat f.json` in
+  bash): only the prompt is removed from the last line.
+- A program's own prompt (`Volume to use # `, `cqlsh> `) is reported as `prompt-changed`,
+  and the next command is refused instead of being typed into that program.
+  `accept_prompt=true` continues in a shell whose prompt is not recognised.
+- Commands that bash or zsh would rewrite through history expansion (`!x`, `"Hello!"`,
+  `^old^new`) are refused; put a literal `!` in single quotes.
 - Progress text ending in a prompt symbol (`45% `, `Downloading... $ `, `####`) no
   longer counts as an idle shell. A personal prompt ending that way is now refused.
 - PGP private key blocks are redacted, and a few other lines printed into the middle of

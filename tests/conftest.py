@@ -144,6 +144,7 @@ def lockdir(tmp_path, monkeypatch):
     d.mkdir(mode=0o700)
     monkeypatch.setattr(server, "LOCK_DIR", d)
     monkeypatch.setattr(server, "LOCK_WAIT", 0.3)
+    server._TRUSTED_PROMPTS.clear()
     # Existing mechanical tests exercise local FakeTerm tabs and assert exact output line offsets;
     # keep secret redaction and dangerous-command blocking ON to catch regressions.
     monkeypatch.setenv("TERMIUS_ALLOW_LOCAL_TERMINAL", "1")

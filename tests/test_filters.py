@@ -1,4 +1,6 @@
 """Pure functions: output cleaning, prompt detection, key table."""
+import time
+
 import pytest
 
 import server
@@ -159,3 +161,21 @@ def test_budgets_can_be_raised_by_environment():
 def test_invalid_budgets_stop_the_server_instead_of_being_guessed(env):
     res = _import_with(env)
     assert res.returncode != 0 and "expected an integer" in res.stderr
+
+
+@pytest.mark.parametrize("line", ["+" * 60000 + "!", " " * 60000 + "!", "> " * 30000 + "!",
+                                  "1:" + " " * 60000 + "!", "a+" * 30000 + "!", "a:" * 30000 + "!"])
+def test_private_key_line_check_is_linear(line):
+    started = time.perf_counter()
+    assert not server._pem_body(line)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize("line,body", [
+    ("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=", True), ("  12 | QUJDREVGR0hJSktMTU5PUFFS  ", True),
+    ("x-y+QUJDREVGR0hJSktMTU5P", True), ("> > abc=", True), ("", True), ("+", True),
+    ("Proc-Type: 4,ENCRYPTED", True), ("log-QUJDREVGR0hJSktMTU5P", False),
+    ("app: unrelated log line, printed", False),
+])
+def test_private_key_line_check(line, body):
+    assert server._pem_body(line) is body

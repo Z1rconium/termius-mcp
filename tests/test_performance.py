@@ -167,7 +167,7 @@ def test_run_command_uses_wait_capture_when_supported(lockdir, monkeypatch):
                 res = super()._readCapture(*args)
                 return {**res, "sig": "sig-1"}
             if fn == "waitCapture":
-                tid, token, known, head, tail, wait_ms = args
+                tid, token, known, wait_ms = args
                 await asyncio.sleep(min(wait_ms / 1000.0, 0.25))
                 return {"same": True, "sig": known}
             return await super().call(fn, *args)
@@ -180,7 +180,7 @@ def test_run_command_uses_wait_capture_when_supported(lockdir, monkeypatch):
     assert out.splitlines()[-1] == "fast"
     wait_calls = [c for c in wb.calls if c[0] == "waitCapture"]
     read_calls = [c for c in wb.calls if c[0] == "readCapture"]
-    assert len(read_calls) == 1
+    assert len(read_calls) == 2         # the output, and a last look before returning
     assert len(wait_calls) >= 1
 
 
@@ -204,3 +204,52 @@ def test_sftp_upload_uses_wait_transfer_when_supported(bridge, monkeypatch, tmp_
     res = run(server.sftp_upload(str(f), "remote-a", "/upload", timeout=5))
     assert res["status"] == "completed"
     assert [c[0] for c in calls] == ["startUpload", "waitTransfer"]
+
+
+@pytest.mark.parametrize("chars,most", [(10, 10), (2000, 6)])
+def test_busy_screen_is_read_at_a_bounded_rate_with_stalled_page_timers(lockdir, monkeypatch, chars, most):
+    """The page answers waits only on writes, never by its own timer (a hidden window)."""
+    t = FakeTerm("aaaa1111-0000-0000-0000-000000000001")
+
+    class Busy(FakeBridge):
+        supports_wait, reads, writes, started = True, 0, 0, None
+
+        def tick(self):
+            now = asyncio.get_running_loop().time()
+            self.started = self.started or now
+            if now - self.started < 1.5:
+                self.writes += 1
+                t.lines.append(f"{self.writes} " + "x" * chars)
+                self.last = now
+                return True
+            if t.lines[-1] != t.prompt + " ":
+                t.lines.append(t.prompt + " ")
+                self.last = now
+                return True
+            return False
+
+        async def call(self, fn, *args):
+            if fn == "input" and args[1] == "\r":
+                t.lines.append("")
+                return True
+            if fn == "waitCapture":
+                while not self.tick():
+                    await asyncio.sleep(0.02)
+                return {"changed": True}
+            if fn == "readCapture":
+                self.tick()
+                self.reads += 1
+                tid, token, *_ = args
+                res = super()._readCapture(tid, token)
+                if chars > 100:
+                    res["lines"] = ["y" * 70000] + res["lines"]
+                idle = (asyncio.get_running_loop().time() - self.last) * 1000
+                return {**res, "sig": f"s{self.reads}", "idle_ms": idle}
+            return await super().call(fn, *args)
+
+    b = Busy([t])
+    monkeypatch.setattr(server, "Page", lambda: b)
+    run(server.claim_terminal(t.id))
+    out = run(server.run_command("stream", t.id, timeout=6))
+    assert "status: prompt-observed" in out
+    assert b.reads <= most

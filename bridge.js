@@ -157,7 +157,9 @@
   const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?/g;
   const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
   const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
-  const PEM_CONT_RE = /(?:^|[\s:|>+])[A-Za-z0-9+/]{16,}={0,2}\s*$|^\s*(?:(?:\d+\s*[:|\t-]|\+|>[>\s]*|[A-Za-z0-9_.-]+\s*\|)\s*)?(?:[A-Za-z0-9+/]{0,15}={0,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*)\s*$/;
+  // For a trimmed line. Linear on purpose (see _PEM_BODY_RE in server.py): this runs on
+  // the thread that draws Termius.
+  const PEM_CONT_RE = /(?:^|[\s:|>]|(?<![A-Za-z0-9+/])[A-Za-z0-9/]*\+)[A-Za-z0-9+/]{16,}={0,2}$|^(?:(?:\d+\s*[:|\t-]|\+|[A-Za-z0-9_.-]+\s*\|)\s*|>[>\s]*)?(?:[A-Za-z0-9+/]{0,15}={0,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*)$/;
   // 0 = outside a key; else how many more non-key lines end it. A log line printed
   // into the middle of a key must not.
   const PEM_GAP = 3;
@@ -168,7 +170,7 @@
     if (PEM_BEGIN_RE.test(s)) return PEM_GAP + 1;
     if (!inPem) return 0;
     const left = inPem === true ? PEM_GAP + 1 : inPem;
-    if (PEM_CONT_RE.test(s)) return PEM_GAP + 1;
+    if (PEM_CONT_RE.test(s.trim())) return PEM_GAP + 1;
     return PEM_PROMPT_RE.test(s) ? 0 : left - 1;
   };
   const pemOpenBefore = (b, startRow) => {
@@ -439,15 +441,15 @@
       const {marker, text} = anchorAtCursor(terminal);
       const c = {id, terminal, marker, text, created: Date.now(), resized: false, recheck: false,
         unresolved: null, resizes: 0, writes: null, outputDigest: null, revision: 0,
-        frozen: null, waiters: new Set()};
+        frozen: null, waiters: new Set(), lastWrite: Date.now()};
       if (typeof terminal.onResize === 'function') {
-        c.resize = terminal.onResize(() => { c.resized = true; c.recheck = true; c.resizes++; wakeCapture(c); });
+        c.resize = terminal.onResize(() => { c.resized = true; c.recheck = true; c.resizes++; c.lastWrite = Date.now(); wakeCapture(c); });
       }
       // Termius 9.38.1's xterm reports parsed writes; @xterm/headless 5.5 does not, and
       // then every read stays a full read.
       if (typeof terminal.onWriteParsed === 'function') {
         c.writes = 0;
-        c.written = terminal.onWriteParsed(() => { c.writes++; wakeCapture(c); });
+        c.written = terminal.onWriteParsed(() => { c.writes++; c.lastWrite = Date.now(); wakeCapture(c); });
       }
       captures.set(token, c);
       return {token};
@@ -473,8 +475,15 @@
     // `known`: the sig of the caller's last full read; if nothing changed since, only
     // {same: true} is returned. output_revision tracks complete normalized text,
     // including omitted lines. `head`/`tail`: see capLines (omitted = full list).
+    // idle_ms: how long ago the last write or resize was (absent without a write counter).
     readCapture(id, token, known, head, tail) {
-      const c = capture(id, token), b = c.terminal.buffer.active;
+      const c = capture(id, token), r = this.readScreen(c, id, known, head, tail);
+      if (!r.same && c.writes != null) r.idle_ms = Math.max(0, Date.now() - c.lastWrite);
+      return r;
+    },
+
+    readScreen(c, id, known, head, tail) {
+      const b = c.terminal.buffer.active;
       if (c.recheck && !c.unresolved) {
         const found = findAnchor(c);
         if (found.reason) c.unresolved = found.reason;
@@ -531,25 +540,18 @@
         anchor_lost: false, sig, output_revision: captureRevision(c, digest)};
     },
 
-    waitCapture(id, token, known, head, tail, waitMs) {
-      const first = this.readCapture(id, token, known, head, tail);
-      if (!first.same || !(waitMs > 0) || typeof setTimeout !== 'function') return first;
-      const c = captures.get(token);
-      if (!c || c.writes == null) return first;
-      return new Promise((resolve, reject) => {
-        let done = false;
-        let timer = null;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          c.waiters.delete(finish);
-          if (timer != null && typeof clearTimeout === 'function') clearTimeout(timer);
-          if (captures.get(token) !== c) { resolve({same: true, sig: known}); return; }
-          try { resolve(this.readCapture(id, token, known, head, tail)); }
-          catch (e) { reject(e); }
-        };
-        c.waiters.add(finish);
-        timer = setTimeout(finish, Math.min(waitMs, 5000));
+    // {changed: true} at once if the screen differs from `known`, else on the next write or
+    // resize; {same: true} after waitMs. The caller then reads, and does all the timing: Chromium stretches timers here to a second or more while the
+    // Termius window is hidden, but not events. A new wait ends the previous one.
+    waitCapture(id, token, known, waitMs) {
+      const c = capture(id, token);
+      wakeCapture(c);
+      if (c.writes == null || captureSig(c) !== known) return {changed: true};
+      if (!(waitMs > 0) || typeof setTimeout !== 'function') return {same: true, sig: known};
+      return new Promise(resolve => {
+        const timer = setTimeout(() => { c.waiters.delete(wake); resolve({same: true, sig: known}); }, Math.min(waitMs, 5000));
+        const wake = () => { clearTimeout(timer); resolve({changed: true}); };
+        c.waiters.add(wake);
       });
     },
 

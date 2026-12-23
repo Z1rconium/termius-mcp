@@ -353,7 +353,17 @@ def test_prompt_quiet_window_is_not_shortened(bridge, term):
     out = run(server.run_command("echo hi", term.id, timeout=5))
     elapsed = time.monotonic() - at["enter"]
     assert "status: prompt-observed" in out
-    assert server.PROMPT_QUIET <= elapsed < server.PROMPT_QUIET + 0.6
+    # The prompt the command was typed at came back, so the short window applies.
+    assert server.SAME_PROMPT_QUIET <= elapsed < server.SAME_PROMPT_QUIET + 0.6
+
+
+def test_other_shell_prompt_keeps_the_full_quiet_window(bridge, term):
+    _submit_shows(term, "root@box:~# ", busy=False)
+    at = _timed_submit(term)
+    run(server.claim_terminal(term.id))
+    out = run(server.run_command("sudo -i", term.id, timeout=5))
+    assert "status: prompt-observed" in out
+    assert time.monotonic() - at["enter"] >= server.PROMPT_QUIET
 
 
 def test_input_quiet_window_is_not_shortened(bridge, term):
