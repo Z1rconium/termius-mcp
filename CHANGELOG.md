@@ -24,6 +24,12 @@
 
 ## Unreleased
 
+- Progress text ending in a prompt symbol (`45% `, `Downloading... $ `, `####`) no
+  longer counts as an idle shell. A personal prompt ending that way is now refused.
+- PGP private key blocks are redacted, and a few other lines printed into the middle of
+  a key no longer expose the rest of it.
+- A tab title can no longer take over a session id prefix shorter than 4 characters.
+- The command guard also catches `rm -r` on `//`, `/etc/*` and a user's home directory.
 - `scripts/approval_mode.py` switches Claude Code and Codex between asking before the
   nine acting tools (`ask`) and running them without asking (`all-approved`). It also
   handles the `termius-mcp` Claude Code plugin when enabled in `settings.json`,

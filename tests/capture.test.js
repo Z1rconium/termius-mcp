@@ -440,3 +440,18 @@ test('readCapture reports tail_in_pem when omitted output leaves a private key o
   assert.equal(all.tail_in_pem, false);
   bridge.stopCapture('a', 'pem-cap');
 });
+
+test('a log line or PGP block inside a private key keeps the window marked in_pem', async t => {
+  const body = Array.from({length: 30}, (_, i) => String(i).padEnd(64, 'x'));
+  for (const kind of ['RSA PRIVATE KEY', 'PGP PRIVATE KEY BLOCK']) {
+    const terminal = new Terminal({cols: 100, rows: 10, scrollback: 200, allowProposedApi: true});
+    t.after(() => terminal.dispose());
+    const lines = [`-----BEGIN ${kind}-----`, ...body];
+    lines.splice(5, 0, 'app: unrelated log line, printed mid-key!');
+    await write(terminal, lines.join('\r\n'));
+    const bridge = load(terminal);
+    assert.equal(bridge.read('a', 15).in_pem, true);
+    await write(terminal, `\r\n-----END ${kind}-----\r\n$ a\r\n$ b\r\n$ `);
+    assert.equal(bridge.read('a', 34).in_pem, false);
+  }
+});

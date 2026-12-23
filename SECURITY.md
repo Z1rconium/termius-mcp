@@ -90,7 +90,8 @@ Common REPL and shell continuation prompts (`>`, `>>>`, `dquote>`, `db=#`,
 another program's prompt for a shell.
 A line with text after a prompt symbol counts as already typed, even if it ends in
 another one. A personal prompt with `$ `, `# `, `% `, `> ` or `❯ ` in its middle is
-therefore refused.
+therefore refused. So is one that reads like program output: ending in a number and
+`%`, in `...` and a prompt symbol, or in `###`. Output in other shapes can still pass.
 `prompt-observed` does not establish an exit code. Terminal text is rendered,
 filtered and capped, rather than a complete byte-exact execution log. Buffer
 loss and observation failure are reported explicitly. A timeout or lost

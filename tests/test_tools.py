@@ -139,7 +139,7 @@ def test_run_command_refuses_while_the_screen_is_still_changing(bridge, term):
 
     def redraw(t):
         n["i"] += 1
-        t.lines[-1] = f"progress {n['i']}% "
+        t.lines[-1] = f"frame {n['i']} > "
     term.on_read = redraw
     claim()
     with pytest.raises(RuntimeError, match="still changing"):

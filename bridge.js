@@ -155,21 +155,28 @@
   };
 
   const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?/g;
-  const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-  const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
-  const PEM_CONT_RE = /(?:^|[\s:|>+])[A-Za-z0-9+/]{16,}={0,2}\s*$|^\s*(?:(?:\d+\s*[:|\t-]|\+|>[>\s]*|[A-Za-z0-9_.-]+\s*\|)\s*)?(?:[A-Za-z0-9+/]{0,15}={0,2}|(?:Proc-Type|DEK-Info|Comment|Version):[^\n]*)\s*$/;
+  const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+  const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+  const PEM_CONT_RE = /(?:^|[\s:|>+])[A-Za-z0-9+/]{16,}={0,2}\s*$|^\s*(?:(?:\d+\s*[:|\t-]|\+|>[>\s]*|[A-Za-z0-9_.-]+\s*\|)\s*)?(?:[A-Za-z0-9+/]{0,15}={0,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*)\s*$/;
+  // 0 = outside a key; else how many more non-key lines end it. A log line printed
+  // into the middle of a key must not.
+  const PEM_GAP = 3;
+  const PEM_PROMPT_RE = /^(?:[$#%❯]|\S*@.{0,80}?[$#%❯])(?:\s|$)/; // ends it at once
   const stepPem = (inPem, raw) => {
     const s = String(raw || '').replace(ANSI_RE, '');
-    if (PEM_END_RE.test(s)) return false;
-    if (PEM_BEGIN_RE.test(s)) return true;
-    return inPem ? PEM_CONT_RE.test(s) : false;
+    if (PEM_END_RE.test(s)) return 0;
+    if (PEM_BEGIN_RE.test(s)) return PEM_GAP + 1;
+    if (!inPem) return 0;
+    const left = inPem === true ? PEM_GAP + 1 : inPem;
+    if (PEM_CONT_RE.test(s)) return PEM_GAP + 1;
+    return PEM_PROMPT_RE.test(s) ? 0 : left - 1;
   };
   const pemOpenBefore = (b, startRow) => {
     if (startRow <= 0) return false;
     const from = logicalStart(b, Math.max(0, startRow - 400));
     let inPem = false;
     for (const line of logical(b, from, startRow)) inPem = stepPem(inPem, line);
-    return inPem;
+    return !!inPem;
   };
 
   const identityOf = cfg => (cfg && cfg.identity) || null;
@@ -348,7 +355,7 @@
     if (!(head >= 0 && tail >= 0) || n <= head + tail) return {lines: lines.slice(0, n), head: n, omitted: 0, tail_in_pem: false};
     let inPem = false;
     for (let i = 0; i < n - tail; i++) inPem = stepPem(inPem, lines[i]);
-    return {lines: [...lines.slice(0, head), ...lines.slice(n - tail, n)], head, omitted: n - head - tail, tail_in_pem: inPem};
+    return {lines: [...lines.slice(0, head), ...lines.slice(n - tail, n)], head, omitted: n - head - tail, tail_in_pem: !!inPem};
   };
   const logicalStart = (b, row) => {
     while (row > 0 && b.getLine(row) && b.getLine(row).isWrapped) row--;

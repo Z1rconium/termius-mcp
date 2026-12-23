@@ -170,6 +170,16 @@ _PROMPT_OMZ_PREFIX_RE = re.compile(r"^(➜ +\S+(?: git:\([^)]*\))?(?: ✗)?) (.*
 _NON_PROMPT_PREFIX_RE = re.compile(r"^(?:Downloading|Progress\b|\d+%)", re.IGNORECASE)
 
 
+# Program output that ends in a prompt symbol and a space: progress text, "45%",
+# "Working... $", a "####" bar. "host 2024 %" (zsh in a numeric directory) stays a prompt.
+_OUTPUT_TAIL_RE = re.compile("|".join([
+    r"^\s*(?i:downloading|progress)(?:[\s:.…]|$)",
+    r"(?:^|[\s(\[|:])\d+(?:[.,]\d+)?%$",
+    r"(?:\.{3}|…)\s*[$#%>❯]$",
+    r"(?:^|[\s\[|])#{3,}$",
+]))
+
+
 def _is_prompt(line: str) -> bool:
     return (bool(line) and not NOT_SHELL.search(line)
             and bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line)))
@@ -192,7 +202,7 @@ def _at_prompt(read: dict) -> bool:
     Output such as "Downloading... 45%" fails: no space after the symbol."""
     line = ANSI.sub("", read["prompt_line"]).rstrip()
     before = ANSI.sub("", read.get("before_cursor", ""))
-    return (_is_prompt(line) and before.endswith(" ")
+    return (_is_prompt(line) and not _OUTPUT_TAIL_RE.search(line) and before.endswith(" ")
             and bool(before.strip()) and line.endswith(before.rstrip())
             and not _typed_after_prompt(line))
 
@@ -721,7 +731,7 @@ _IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 _BRACKET_HOST_PORT_RE = re.compile(r"^\[([^\]]+)\](:\d+)?$")
 
 _REDACT_RULES: tuple[tuple[re.Pattern, str], ...] = (
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)"),
      "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
@@ -768,16 +778,18 @@ _REDACT_RULES: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"((?:密码|密碼|口令|密钥)\s*[:：=]\s*)[!-~]{4,}"), r"\1[REDACTED]"),
 )
 
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 # A line that can be part of a key body: base64 (also behind a quote, diff, or log prefix),
 # the short last line, a blank line or an armor header.
 _PEM_BODY_RE = re.compile(
     r"(?:^|[\s:|>+])[A-Za-z0-9+/]{16,}={0,2}\s*$"
     r"|^\s*(?:(?:\d+\s*[:|\t-]|\+|>[>\s]*|[A-Za-z0-9_.-]+\s*\|)\s*)?"
-    r"(?:[A-Za-z0-9+/]{0,15}={0,2}|(?:Proc-Type|DEK-Info|Comment|Version):[^\n]*)\s*$"
+    r"(?:[A-Za-z0-9+/]{0,15}={0,2}|=[A-Za-z0-9+/]{4}"
+    r"|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*)\s*$"
 )
 _PEM_PLAIN_CONT_RE = re.compile(
-    r"^[A-Za-z0-9+/]{0,76}={0,2}\s*$|^(?:Proc-Type|DEK-Info|Comment|Version):[^\n]*$"
+    r"^[A-Za-z0-9+/]{0,76}={0,2}\s*$|^=[A-Za-z0-9+/]{4}\s*$"
+    r"|^(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n]*$"
 )
 
 
@@ -798,22 +810,29 @@ def _prefix_re(prefix: str) -> re.Pattern | None:
     return re.compile(r"^\s*" + "".join(parts))
 
 
+# This many other lines in a row may sit inside a key (bridge.js has the same number).
+PEM_GAP = 3
+_PEM_PROMPT_RE = re.compile(r"^(?:[$#%❯]|\S*@.{0,80}?[$#%❯])(?:\s|$)")
+
+
 def _redact_leading_pem(text: str) -> str:
     """When the renderer says the window starts inside an unclosed private key, hide the
     leading key body lines (and closing END line, if present) before other rules run."""
     lines = text.split("\n")
-    i = 0
-    while i < len(lines):
-        if _PEM_END_RE.search(lines[i]):
-            i += 1
+    cut = gap = 0
+    for i, line in enumerate(lines):
+        if _PEM_END_RE.search(line):
+            cut = i + 1
             break
-        if _PEM_BODY_RE.search(lines[i]):
-            i += 1
+        if _PEM_BODY_RE.search(line):
+            cut, gap = i + 1, 0
             continue
-        break
-    if i == 0:
+        gap += 1                    # a log line printed into the middle of the key
+        if gap > PEM_GAP or _PEM_PROMPT_RE.match(line):
+            break
+    if not cut:
         return text
-    return "\n".join(["[REDACTED_PRIVATE_KEY]", *lines[i:]])
+    return "\n".join(["[REDACTED_PRIVATE_KEY]", *lines[cut:]])
 
 
 def _redact_headless_keys(text: str) -> str:
@@ -863,7 +882,10 @@ _DANGEROUS_COMMAND_RULES: tuple[tuple[re.Pattern, str], ...] = (
         r"(?:^|[;&|]|\$\(|`)\s*(?:sudo\s+)?rm\b"
         r"(?=[^\n;&|]*(?:\s--recursive\b|\s-[A-Za-z]*[rR][A-Za-z]*\b))"
         r"[^\n;&|]*\s+"
-        r"(?:/\*?|~(?:/\*?)?|\$HOME(?:/\*?)?|\$\{HOME\}(?:/\*?)?|/(?:etc|var|usr|boot|home|root)/?)"
+        r"[\"']?(?:/(?:\.?/)*\*?"                           # /, //, /./, /*
+        r"|(?:~|\$HOME|\$\{HOME\})(?:/+\*?)?"
+        r"|/(?:\.?/)*(?:etc|var|usr|boot|home|root|Users)(?:/+\*?)?"
+        r"|/(?:\.?/)*(?:home|Users)/+[^/\s;&|)`\"'*]+(?:/+\*?)?)[\"']?"    # one user's home
         r"(?=\s|$|[;&|)`])"
     ), "recursive deletion of root or system/home directory"),
     (re.compile(r"(?i)\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\b"), "filesystem format/wipe"),
@@ -1214,7 +1236,7 @@ def _session_hits(sessions: list[dict], key: str) -> tuple[list[dict], bool]:
     for by_title, match in tiers:
         hits = [s for s in sessions if match(s)]
         if hits:
-            if by_title and len(key) >= 4:
+            if by_title:
                 id_hits = [s for s in sessions if s not in hits and s["id"].lower().startswith(key)]
                 if id_hits:
                     return hits + id_hits, True
