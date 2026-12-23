@@ -164,7 +164,9 @@ def test_invalid_budgets_stop_the_server_instead_of_being_guessed(env):
 
 
 @pytest.mark.parametrize("line", ["+" * 60000 + "!", " " * 60000 + "!", "> " * 30000 + "!",
-                                  "1:" + " " * 60000 + "!", "a+" * 30000 + "!", "a:" * 30000 + "!"])
+                                  "1:" + " " * 60000 + "!", "a+" * 30000 + "!", "a:" * 30000 + "!"],
+                         # pytest puts the id in an environment variable; Windows caps those.
+                         ids=["plus", "spaces", "quotes", "numbered", "a-plus", "a-colon"])
 def test_private_key_line_check_is_linear(line):
     started = time.perf_counter()
     assert not server._pem_body(line)

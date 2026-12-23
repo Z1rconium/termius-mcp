@@ -11,7 +11,9 @@ jobs:
   offline:
     # The adapter targets macOS Termius. These suites need no Termius, debug port,
     # credentials or remote host.
-    runs-on: macos-latest
+    # Intel image: jobs for the arm64 ones (macos-latest) were repeatedly cancelled after
+    # 15 minutes without getting a runner. Nothing here depends on the architecture.
+    runs-on: macos-26-intel
     timeout-minutes: 20
     strategy:
       fail-fast: false

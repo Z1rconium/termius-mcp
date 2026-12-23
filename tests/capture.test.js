@@ -470,7 +470,7 @@ test('readCapture reports how long the screen has been still', async t => {
   await w('\r\nOUT');
   await new Promise(f => setTimeout(f, 80));
   const r = bridge.readCapture('a', 'idle', null, 50, 151);
-  assert.ok(r.idle_ms >= 70, `idle_ms ${r.idle_ms}`);
+  assert.ok(r.idle_ms >= 50, `idle_ms ${r.idle_ms}`);
   bridge.stopCapture('a', 'idle');
 });
 

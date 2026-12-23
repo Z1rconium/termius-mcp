@@ -180,7 +180,9 @@ def test_run_command_uses_wait_capture_when_supported(lockdir, monkeypatch):
     assert out.splitlines()[-1] == "fast"
     wait_calls = [c for c in wb.calls if c[0] == "waitCapture"]
     read_calls = [c for c in wb.calls if c[0] == "readCapture"]
-    assert len(read_calls) == 2         # the output, and a last look before returning
+    # The output, and a last look before returning. A coarse clock (Windows: about 15 ms)
+    # can end a wait slightly early and add a read; polling would make far more.
+    assert 2 <= len(read_calls) <= 4
     assert len(wait_calls) >= 1
 
 
