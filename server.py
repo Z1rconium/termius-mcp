@@ -83,7 +83,45 @@ import websockets
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = low - 1
+    if not low <= value <= high:
+        raise ValueError(f"{name}={raw!r}: expected an integer from {low} to {high}")
+    return value
+
+
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = low - 1.0
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"{name}={raw!r}: expected a number from {low} to {high}")
+    return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name}={raw!r}: expected a boolean (1/0, true/false, yes/no, on/off)")
+
+
+_port_raw = os.environ.get("TERMIUS_CDP_PORT", "").strip()
+PORT = _env_int("TERMIUS_CDP_PORT", 9222, 1, 65535) if _port_raw else 9222
 if sys.platform == "darwin":
     TERMIUS_ORIGIN = "file:///Applications/Termius.app/"
     TERMIUS_APP = Path("/Applications/Termius.app")
@@ -96,6 +134,8 @@ else:
     _exe_override = os.environ.get("TERMIUS_EXE", "").strip()
     if _exe_override:
         TERMIUS_APP = Path(_exe_override)
+        if not TERMIUS_APP.is_absolute():
+            raise ValueError(f"TERMIUS_EXE={_exe_override!r}: expected an absolute path")
         TERMIUS_ORIGIN = TERMIUS_APP.parent.as_uri() + "/"
         _ORIGIN_RE = None
     else:
@@ -112,6 +152,8 @@ def _origin_matches(url) -> bool:
         return False
     if _ORIGIN_RE is not None:      # the bare prefix would accept any path under it
         return bool(_ORIGIN_RE.match(url))
+    if sys.platform == "win32":
+        return url[:len(TERMIUS_ORIGIN)].lower() == TERMIUS_ORIGIN.lower()
     return url.startswith(TERMIUS_ORIGIN)
 BRIDGE = ((Path(__file__).parent / "bridge.js").read_text(encoding="utf-8")
           + ";\n" + (Path(__file__).parent / "native.js").read_text(encoding="utf-8"))
@@ -163,7 +205,8 @@ NOT_SHELL = re.compile("|".join([
 
 
 _PASSWORD_PROMPT_RE = re.compile(
-    r"(?i)(?:(?:password|passphrase|verification\s+code|one-time\s+code|\bpin|\botp)"
+    r"(?i)(?:(?:password|passphrase|verification\s+code|one-time\s+code|2fa\s+code|"
+    r"mfa\s+code|authenticator\s+code|\btotp\b|secret\s+key|\bpin|\botp)"
     r"(?:\s+for\s+.{1,200}?)?\s*[:：?]"                 # "passphrase for key '/x':"
     r"|(?:密码|密碼|口令|验证码|驗證碼).{0,40}?[:：?？])\s*$"
 )
@@ -186,6 +229,10 @@ _OUTPUT_TAIL_RE = re.compile("|".join([
 # "switch>") and cmd.exe. Only a bare name counts, so "45%" and "building #" do not.
 _NO_SPACE_PROMPT_RE = re.compile(
     r"^(?:([A-Za-z][\w.-]{1,62})(?:\([\w.-]+\))?[#>]|[A-Za-z]:\\[^<>|]*>)$")
+_NO_SPACE_PROMPT_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z]:\\[^<>|]*>|([A-Za-z][\w.-]{1,62})(?:\([\w.-]+\))?[#>](?![=>]))")
+_SHELL_CONTINUATION_LINE_RE = re.compile(
+    rf"^(\s*>{{1,2}}(?!>)|{_ZSH_PS2}(?: {_ZSH_PS2})*>)(?: (.*))?$")
 
 
 def _is_prompt(line: str) -> bool:
@@ -371,7 +418,30 @@ def _at_shell_line(read: dict) -> tuple[bool, str, str]:
             return split(m.end())
         # The first delimiter belongs to a REPL / PS2 prompt (e.g. "mysql> SELECT ...").
         return False, "", ""
+    ns = _NO_SPACE_PROMPT_PREFIX_RE.match(line)
+    if ns:
+        prefix = ns.group(0)
+        if _NO_SPACE_PROMPT_RE.match(prefix) and not NOT_SHELL.search(prefix) \
+                and (not before or before.startswith(prefix)):
+            return split(ns.end())
     return False, "", ""
+
+
+def _at_shell_continuation(read: dict) -> tuple[bool, str, str]:
+    """True when the cursor sits on a shell PS2 continuation line ('>', '>>', zsh 'dquote>').
+    Does not match Python '>>>' or database/program REPL prompts."""
+    line = ANSI.sub("", read.get("prompt_line", "")).rstrip()
+    before = ANSI.sub("", read.get("before_cursor", ""))
+    m = _SHELL_CONTINUATION_LINE_RE.match(line)
+    if not m:
+        return False, "", ""
+    prompt = m.group(1)
+    start = len(prompt) + (1 if line[len(prompt):len(prompt) + 1] == " " else 0)
+    if before and not before.startswith(line[:start]):
+        return False, "", ""
+    if not before:
+        return True, line[start:], ""
+    return True, before[start:], line[len(before):]
 
 
 def _awaits_input(read: dict, tail: str) -> bool:
@@ -405,30 +475,6 @@ ECHO_WAIT = 5.0
 READ_PAUSE, READ_BUSY, READ_HEAVY = 0.06, 0.25, 0.5
 HEAVY_CHARS, HEAVY_SECONDS = 65536, 0.03
 INPUT_QUIET = 2.0
-
-
-def _env_int(name: str, default: int, low: int, high: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        value = low - 1
-    if not low <= value <= high:
-        raise ValueError(f"{name}={raw!r}: expected an integer from {low} to {high}")
-    return value
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{name}={raw!r}: expected a boolean (1/0, true/false, yes/no, on/off)")
 
 
 # Claude Code saves an MCP text result over 50,000 characters to a file and warns above
@@ -543,16 +589,23 @@ def _reopen_termius_window() -> None:
         script = (
             "$p = Get-AppxPackage -Name 'Crystalnix.Termius' -ErrorAction SilentlyContinue | "
             "Sort-Object Version -Descending | Select-Object -First 1; "
-            "if (-not $p) { exit 3 }; "
+            "$pinned = $env:TERMIUS_PINNED_EXE; "
+            "if ($p) { "
+            "$cmd = if ($pinned) { $pinned } else { Join-Path $p.InstallLocation 'app\\Termius.exe' }; "
             "Invoke-CommandInDesktopPackage -PackageFamilyName $p.PackageFamilyName "
-            "-AppId 'Crystalnix.Termius' "
-            "-Command (Join-Path $p.InstallLocation 'app\\Termius.exe')"
+            "-AppId 'Crystalnix.Termius' -Command $cmd "
+            "} elseif ($pinned -and (Test-Path $pinned)) { "
+            "Start-Process -FilePath $pinned "
+            "} else { exit 3 }"
         )
+        env = os.environ.copy()
+        if TERMIUS_APP is not None:
+            env["TERMIUS_PINNED_EXE"] = str(TERMIUS_APP)
         sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
         ps_candidate = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         ps_exe = str(ps_candidate) if ps_candidate.exists() else "powershell.exe"
         res = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-Command", script],
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True, timeout=30, env=env)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
         raise RuntimeError(f"Failed to reopen Termius: {detail}")
@@ -650,7 +703,7 @@ def _target_ws() -> tuple[str, int]:
     return url, len(primary)
 
 
-CDP_IDLE_SECONDS = float(os.environ.get("TERMIUS_CDP_IDLE", "60"))
+CDP_IDLE_SECONDS = _env_float("TERMIUS_CDP_IDLE", 60.0, 0.1, 3600.0)
 BRIDGE_MISSING = "__TERMIUS_BRIDGE_MISSING__"
 _CDP_POOL: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _CDPConnection] = weakref.WeakKeyDictionary()
 _CDP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
@@ -877,7 +930,7 @@ class Page:
 # ---------- filtering & security helpers ------------------------------------
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_CLOSE_FRAME_RE = re.compile(r"</(untrusted-terminal-output)", re.IGNORECASE)
+_CLOSE_FRAME_RE = re.compile(r"<\s*/\s*(untrusted-terminal-output)", re.IGNORECASE)
 _IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 _BRACKET_HOST_PORT_RE = re.compile(r"^\[([^\]]+)\](:\d+)?$")
 
@@ -1029,15 +1082,20 @@ _INTERPRETER_RUNS_STDIN = (
     r"(?![^\n]*(?:\b(?:exec|eval|compile|system|popen|spawn\w*|subprocess|pty|importlib|__import__"
     r"|runpy|qx)\b|\bos\s*[.,]|\bimport\s+os\b|/dev/(?:stdin|fd)|`)))"
 )
+_SHELL_OR_SCRIPT_EXEC = r"(?:(?:ba|z|da|k|fi|tc|c)?sh|pwsh|powershell(?:\.exe)?|node(?:js)?|php|lua)\b"
 _DANGEROUS_COMMAND_RULES: tuple[tuple[re.Pattern, str], ...] = (
-    (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
+    (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?" + _SHELL_OR_SCRIPT_EXEC),
      "remote script piped to shell"),
     (re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n;|&]*\|\s*(?:sudo\s+)?" + _INTERPRETER_RUNS_STDIN),
      "remote script piped to interpreter"),
     (re.compile(r"(?i)\b(?:ba|z|da|k)?sh\b[^\n;|&]*(?:-c\s+[\"']?\$\([^)]*\b(?:curl|wget|fetch)\b|<\(\s*(?:curl|wget|fetch)\b)"),
      "remote command substitution executed by shell"),
-    (re.compile(r"(?i)\b(?:base64\s+(?:-d|--decode)|xxd\s+-r)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh\b|"
-                + _INTERPRETER_RUNS_STDIN + ")"),
+    (re.compile(r"(?i)\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n;|&]*\|\s*(?:iex|Invoke-Expression)\b"),
+     "remote script piped to Invoke-Expression"),
+    (re.compile(r"(?i)\b(?:iex|Invoke-Expression)\b[^\n;|&]*\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod|DownloadString|DownloadData)\b"),
+     "remote download executed by Invoke-Expression"),
+    (re.compile(r"(?i)\b(?:base64\s+(?:-d|--decode)|xxd\s+-r)\b[^\n;|&]*\|\s*(?:sudo\s+)?(?:"
+                + _SHELL_OR_SCRIPT_EXEC + "|" + _INTERPRETER_RUNS_STDIN + ")"),
      "encoded payload piped to shell/interpreter"),
     (re.compile(r"/dev/(?:tcp|udp)/"), "reverse shell redirection"),
     (re.compile(r"(?i)\b(?:nc|ncat|netcat)\b[^\n;|&]*\s(?:-[A-Za-z]*[ec]\b|--exec\b)"),
@@ -1057,6 +1115,21 @@ _DANGEROUS_COMMAND_RULES: tuple[tuple[re.Pattern, str], ...] = (
         r"|/(?:\.?/)*(?:home|Users)/+[^/\s;&|)`\"'*]+(?:/+\*?)?)[\"']?"    # one user's home
         r"(?=\s|$|[;&|)`])"
     ), "recursive deletion of root or system/home directory"),
+    (re.compile(
+        r"(?:^|[;&|]|\$\(|`)\s*(?:sudo\s+)?find\s+[\"']?(?:/(?:\.?/)*|(?:~|\$HOME|\$\{HOME\})/?|"
+        r"/(?:\.?/)*(?:etc|var|usr|boot|home|root|Users)/?)[\"']?(?=\s)[^\n;&|]*\s-delete\b"
+    ), "recursive find -delete on root or system/home directory"),
+    (re.compile(
+        r"(?i)(?:^|[;&|])\s*(?:Remove-Item|ri|rmdir|rd|del|erase)\b"
+        r"(?=[^\n;&|]*(?:\s-Recurse\b|\s/s\b))"
+        r"[^\n;&|]*\s+"
+        r"[\"']?(?:[A-Za-z]:\\+\*?|[A-Za-z]:\\+(?:Windows|Users)(?:\\+\*?)?"
+        r"|\$env:(?:SystemRoot|windir|USERPROFILE|HOMEDRIVE)(?:\\+\*?)?"
+        r"|%(?:SystemRoot|windir|USERPROFILE|HOMEDRIVE)%(?:\\+\*?)?)[\"']?"
+        r"(?=\s|$|[;&|)])"
+    ), "recursive deletion of Windows drive or system/profile directory"),
+    (re.compile(r"(?i)(?:^|[;&|(`\n])\s*(?:cmd(?:\.exe)?\s+/c\s+)?format(?:\.com)?\s+[A-Za-z]:(?=\s|$|[;&|/`])"),
+     "Windows drive format"),
     # Not when the command only looks the word up ("which mkfs.ext4", "man wipefs").
     (re.compile(r"(?i)(?:^|[;&|(`\n])(?!\s*(?:sudo\s+)?(?:which|whatis|whereis|type|command\s+-v|apropos"
                 r"|man\s+(?!-)|info|e?grep|ls|cat|tldr)\b)[^\n;&|(`]*\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\b"), "filesystem format/wipe"),
@@ -1085,16 +1158,33 @@ def _redact_secrets(text: str, *, in_pem: bool = False) -> str:
     return _redact_headless_keys(text)     # after the rule for whole keys
 
 
+_REDACT_MAX_LINE = max(MAX_LINE_CHARS + 4096, 65536)
+
+
 def _redact_lines(lines: list[str], head: int | None = None, *,
                   in_pem: bool = False, tail_in_pem: bool = False) -> tuple[list[str], int | None]:
     if not lines or not _redact_enabled():
         return lines, head
-    if head is not None and 0 <= head < len(lines):
-        left = _redact_secrets("\n".join(lines[:head]), in_pem=in_pem).split("\n") if head > 0 else []
-        right = _redact_secrets("\n".join(lines[head:]),
+    clip_nonce = None
+    bounded = lines
+    if any(len(ln) > _REDACT_MAX_LINE for ln in lines):
+        clip_nonce = f"CLIP{uuid.uuid4().hex[:12]}"
+        bounded = [
+            f"{ln[:_REDACT_MAX_LINE]}\x00{clip_nonce}:{len(ln) - _REDACT_MAX_LINE}\x00"
+            if len(ln) > _REDACT_MAX_LINE else ln
+            for ln in lines
+        ]
+    if head is not None and 0 <= head < len(bounded):
+        left = _redact_secrets("\n".join(bounded[:head]), in_pem=in_pem).split("\n") if head > 0 else []
+        right = _redact_secrets("\n".join(bounded[head:]),
                                 in_pem=(in_pem if head == 0 else tail_in_pem)).split("\n")
-        return left + right, len(left)
-    return _redact_secrets("\n".join(lines), in_pem=in_pem).split("\n"), head
+        out, out_head = left + right, len(left)
+    else:
+        out, out_head = _redact_secrets("\n".join(bounded), in_pem=in_pem).split("\n"), head
+    if clip_nonce is not None:
+        marker_re = re.compile(rf"\x00{clip_nonce}:(\d+)\x00")
+        out = [marker_re.sub(lambda m: "." * int(m.group(1)), ln) for ln in out]
+    return out, out_head
 
 
 def _mask_addresses_enabled() -> bool:
@@ -1133,6 +1223,15 @@ def _mask_address(addr: str | None) -> str | None:
     if not addr or not _mask_addresses_enabled():
         return addr
     return ",".join(_mask_single_address(part) for part in str(addr).split(","))
+
+
+def _mask_address_in_text(text: str, addr: str | None) -> str:
+    if not text or not addr or not _mask_addresses_enabled():
+        return text
+    raw = str(addr).strip()
+    if not raw:
+        return text
+    return re.sub(re.escape(raw), lambda _: _mask_address(raw) or raw, text, flags=re.IGNORECASE)
 
 
 def _hidden_chars(text: str) -> set[str]:
@@ -1229,7 +1328,9 @@ def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_te
             "raw terminal input (send_text / send_key) is disabled by TERMIUS_RAW_INPUT=off; "
             "use run_command or send_key('ctrl-c')."
         )
-    tail_check = ANSI.sub("", (before.get("before_cursor") or before.get("prompt_line") or "")).strip()
+    before_clean = ANSI.sub("", before.get("before_cursor") or "").strip()
+    line_clean = ANSI.sub("", before.get("prompt_line") or "").strip()
+    tail_check = before_clean or line_clean
     if _PASSWORD_PROMPT_RE.search(tail_check):
         raise RuntimeError(
             "terminal is waiting at a password/passphrase prompt; "
@@ -1249,13 +1350,15 @@ def _guard_raw_input(before: dict, *, is_key: bool, key_name: str = "", typed_te
     if not ok and _NO_SPACE_PROMPT_RE.match(base) and line.startswith(base):
         ok, head, tail = True, line[len(base):], ""      # "router#show ver"
     if not ok:
-        if mode == "interactive":
+        if mode != "interactive":
+            raise RuntimeError(
+                "terminal is not at a shell prompt (running program, REPL, or interactive "
+                "confirmation); raw input refused. Ask the user or set TERMIUS_RAW_INPUT=interactive."
+            )
+        cont_ok, head, tail = _at_shell_continuation(before)
+        if not cont_ok:
             return                  # a REPL or a question, not a shell command line
-        raise RuntimeError(
-            "terminal is not at a shell prompt (running program, REPL, or interactive "
-            "confirmation); raw input refused. Ask the user or set TERMIUS_RAW_INPUT=interactive."
-        )
-    if mode != "interactive" and _at_prompt(before):
+    elif mode != "interactive" and _at_prompt(before):
         _require_trusted_prompt(tab_id, _prompt_line(before))
     # The command guard applies on a shell line in every raw-input mode.
     if not is_key:
@@ -1284,8 +1387,16 @@ def _local_terminal_allowed() -> bool:
     return _env_bool("TERMIUS_ALLOW_LOCAL_TERMINAL", False)
 
 
+_REMOTE_PROTOCOLS = frozenset({"ssh", "mosh", "telnet"})
+
+
 def _is_local_session(s: dict) -> bool:
-    return (s.get("protocol") or "").strip().lower() == "local"
+    proto = (s.get("protocol") or "").strip().lower()
+    if proto in _REMOTE_PROTOCOLS:
+        return False
+    if not proto and (s.get("host") or s.get("address")):
+        return False
+    return True
 
 
 def _allowlist() -> set[str] | None:
@@ -1401,16 +1512,30 @@ def _session_hits(sessions: list[dict], key: str) -> tuple[list[dict], bool]:
     match that finds anything wins. Titles can be set by the remote side, so they rank
     below the ids and names that the listing shows."""
     def names(s: dict) -> list[str]:
-        out = [_clean_title(s.get("name")).lower()]
+        out = []
+        host = _clean_title(s.get("host")).lower()
+        if host:
+            out.append(host)
         if not _mask_addresses_enabled():
-            out.append((s.get("address") or "").lower())
+            addr = (s.get("address") or "").lower()
+            if addr:
+                out.append(addr)
         return out
+
+    def title_matches(s: dict) -> bool:
+        if key == _clean_title(s.get("title")).lower():
+            return True
+        if not _clean_title(s.get("host")):
+            name = _clean_title(s.get("name")).lower()
+            if name and key == name:
+                return True
+        return False
 
     tiers = (
         (False, lambda s: s["id"].lower() == key),
         (False, lambda s: len(key) >= 8 and s["id"].lower().startswith(key)),
         (False, lambda s: key in names(s)),
-        (True, lambda s: key == _clean_title(s.get("title")).lower()),
+        (True, title_matches),
         (False, lambda s: s["id"].lower().startswith(key)),
     )
     for by_title, match in tiers:
@@ -1485,29 +1610,96 @@ if sys.platform == "win32":
 else:
     _DEFAULT_LOCK_DIR = f"/tmp/termius-mcp-locks-{os.getuid()}"
 LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", _DEFAULT_LOCK_DIR))
-LOCK_WAIT = float(os.environ.get("TERMIUS_LOCK_WAIT", "5"))
+LOCK_WAIT = _env_float("TERMIUS_LOCK_WAIT", 5.0, 0.05, 300.0)
 # run_command requires the screen to stay unchanged this long before it types.
-SETTLE = float(os.environ.get("TERMIUS_SETTLE", "0.3"))
+SETTLE = _env_float("TERMIUS_SETTLE", 0.3, 0.05, 30.0)
 
 
 # os.O_NOFOLLOW does not exist on Windows; 0 keeps the open() calls portable.
 # On POSIX it refuses to follow a symlink planted in the shared lock directory.
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 # Capability check, not sys.platform: ownership and permission bits only exist
 # where os.getuid does (Windows relies on the per-user profile ACLs instead),
 # and tests simulate other platforms by patching sys.platform.
 _HAS_POSIX_UID = hasattr(os, "getuid")
 
 
+def _restrict_windows_dir_acl(path: Path) -> None:
+    """Best-effort ACL tightening on newly created Windows lock directories."""
+    if sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes, ctypes.wintypes as wt
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        TOKEN_QUERY = 0x0008
+        TokenUser = 1
+        token = wt.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+            return
+        try:
+            size = wt.DWORD(0)
+            advapi32.GetTokenInformation(token, TokenUser, None, 0, ctypes.byref(size))
+            if not size.value:
+                return
+            buf = ctypes.create_string_buffer(size.value)
+            if not advapi32.GetTokenInformation(token, TokenUser, buf, size, ctypes.byref(size)):
+                return
+            class _SID_AND_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+            sid = ctypes.cast(buf, ctypes.POINTER(_SID_AND_ATTRIBUTES)).contents.Sid
+            str_sid = wt.LPWSTR()
+            if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(str_sid)):
+                return
+            try:
+                sid_text = str_sid.value
+            finally:
+                kernel32.LocalFree(str_sid)
+        finally:
+            kernel32.CloseHandle(token)
+        if sid_text:
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid_text}:(OI)(CI)F"],
+                capture_output=True, text=True, timeout=5,
+            )
+
+
+def _check_lock_lstat(path: Path) -> None:
+    if _NOFOLLOW != 0:
+        return
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG):
+        raise PermissionError(f"refusing symlink or reparse point {path}")
+
+
+def _verify_lock_fd(fd: int, path: Path) -> None:
+    st = os.fstat(fd)
+    if (not stat.S_ISREG(st.st_mode)
+            or (getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG)
+            or st.st_nlink > 1
+            or (_HAS_POSIX_UID and st.st_uid != os.getuid())):
+        os.close(fd)
+        raise PermissionError(f"unsafe lock/claim file {path}")
+
+
 def _lock_dir() -> Path:
     """Create LOCK_DIR, or check the existing one: a real directory (not a symlink) owned
     by this user and closed to everyone else. A fixed path under /tmp can be created first
     by another local user; claims written into it could then follow their symlinks."""
-    with contextlib.suppress(FileExistsError):
+    created = False
+    try:
         LOCK_DIR.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        pass
+    if created and sys.platform == "win32":
+        _restrict_windows_dir_acl(LOCK_DIR)
     st = os.lstat(LOCK_DIR)
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if getattr(st, "st_file_attributes", 0) & reparse_flag:
+    if getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG:
         raise RuntimeError(f"lock directory {LOCK_DIR} must not be a symlink or junction "
                            "(reparse point); nothing was done.")
     if not stat.S_ISDIR(st.st_mode) or (
@@ -1519,15 +1711,21 @@ def _lock_dir() -> Path:
 
 
 def _open_lock(name: str) -> int:
-    return os.open(_lock_dir() / name, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+    path = _lock_dir() / name
+    _check_lock_lstat(path)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+    _verify_lock_fd(fd, path)
+    return fd
 
 
 def _read_json(path: Path) -> dict | None:
     """None if missing or corrupt. A symlink raises (O_NOFOLLOW) instead of being read."""
+    _check_lock_lstat(path)
     try:
         fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
     except FileNotFoundError:
         return None
+    _verify_lock_fd(fd, path)
     with os.fdopen(fd) as f:
         try:
             return json.loads(f.read())
@@ -1540,6 +1738,7 @@ def _write_json(path: Path, data: dict) -> None:
     follow); os.replace swaps the directory entry and never writes through a link."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    _verify_lock_fd(fd, tmp)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(json.dumps(data))
@@ -1589,7 +1788,7 @@ async def _tab_lock(s: dict):
 
 # Longer than run_command's 600 s cap, so a claim cannot expire while its owner's
 # command is still running (the timer is refreshed when the call starts).
-CLAIM_IDLE = int(os.environ.get("TERMIUS_CLAIM_IDLE", "900"))
+CLAIM_IDLE = _env_int("TERMIUS_CLAIM_IDLE", 900, 601, 86400)
 # The label only helps a human tell holders apart in listings and refusals; ownership is
 # the token. TMPDIR's basename used to serve here, but on macOS it is "T" for every
 # session. Default: the client process that spawned this server.
@@ -1844,7 +2043,7 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
                 if reuse:
                     if dry_run:
                         return (f"dry run ok: would reuse tab {reuse['id'][:8]} "
-                                f"({res['label']}); nothing was opened or claimed.")
+                                f"({_clean_title(res['label'])}); nothing was opened or claimed.")
                     return (f"[{_clean_title(reuse['name'])}] reused existing tab {reuse['id'][:8]} - connected. "
                             f"Claimed by this session; use session='{reuse['id'][:8]}'. "
                             "Pass new_tab=true to open a separate tab instead.")
@@ -1868,13 +2067,13 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
                     try:
                         hostkey = await p.call("answerHostKey", res["address"], mode)
                     except RuntimeError as e:      # several prompts name it: leave to the human
-                        hostkey_err = str(e)
+                        hostkey_err = _mask_address_in_text(str(e), res.get("address"))
                 if len(new) > 1 or (len(new) == 1 and new[0]["connected"]) \
                         or loop.time() >= deadline:
                     break
             if len(new) != 1:
                 what = "several new tabs appeared" if new else "no new tab appeared"
-                raise RuntimeError(f"{what} for {res['label']} within {wait}s; nothing was "
+                raise RuntimeError(f"{what} for {_clean_title(res['label'])} within {wait}s; nothing was "
                                    "claimed. Check list_terminal_sessions.")
             s = new[0]
             with _claims_mutex():
@@ -1894,23 +2093,62 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
             f"session; use session='{s['id'][:8]}'.")
 
 
+def _kh_token_host(token: str) -> str:
+    t = token.strip()
+    if not t:
+        return ""
+    bracket = _BRACKET_HOST_PORT_RE.match(t)
+    if bracket:
+        t = bracket.group(1)
+    elif t.count(":") == 1:
+        host_part, maybe_port = t.rsplit(":", 1)
+        if maybe_port.isdigit():
+            t = host_part
+    return t.lower()
+
+
 async def list_keychain() -> str:
     """List Termius keychain entries by name only: identities (with whether a password
-    is stored), SSH keys, hardware keys, known hosts. No secret material is returned."""
+    is stored), SSH keys, hardware keys, known hosts. No secret material is returned.
+    When TERMIUS_CONNECT_ALLOW is set, entries are scoped to allowed hosts."""
+    allow = _allowlist()
     async with Page() as p:
         k = await p.call("keychain")
-    mask_kh = _allowlist() is not None or _mask_addresses_enabled()
+        hosts = await p.call("hosts") if allow is not None else None
+    mask_kh = allow is not None or _mask_addresses_enabled()
+    identities = k["identities"]
+    ssh_keys = k["ssh_keys"]
+    hardware_keys = k["hardware_keys"]
+    known_hosts = k["known_hosts"]
+    if allow is not None:
+        allowed_hosts = [h for h in (hosts or []) if _connect_allowed(h.get("label") or "")]
+        allowed_idents = {(h.get("identity") or "").strip().lower()
+                          for h in allowed_hosts if (h.get("identity") or "").strip()}
+        identities = [i for i in identities if (i.get("label") or "").strip().lower() in allowed_idents]
+        allowed_keys = {(i.get("ssh_key") or "").strip().lower()
+                        for i in identities if (i.get("ssh_key") or "").strip()}
+        ssh_keys = [x for x in ssh_keys if (x.get("label") or "").strip().lower() in allowed_keys]
+        hardware_keys = [x for x in hardware_keys if (x.get("label") or "").strip().lower() in allowed_keys]
+        allowed_addrs = {(h.get("address") or "").strip().lower()
+                         for h in allowed_hosts if (h.get("address") or "").strip()}
+        filtered_kh = []
+        for x in known_hosts:
+            tokens = [t.strip() for t in str(x.get("hostnames") or "").split(",")
+                      if t.strip() and _kh_token_host(t) in allowed_addrs]
+            if tokens:
+                filtered_kh.append({**x, "hostnames": ",".join(tokens)})
+        known_hosts = filtered_kh
     out = ["identities:"]
     out += [f"  {_clean_title(i['label'])}\tuser={_clean_title(i['username']) or '-'}\tpassword={'yes' if i['has_password'] else 'no'}"
-            f"\tkey={_clean_title(i['ssh_key']) or '-'}" for i in k["identities"]] or ["  (none)"]
+            f"\tkey={_clean_title(i['ssh_key']) or '-'}" for i in identities] or ["  (none)"]
     out.append("ssh_keys:")
-    out += [f"  {_clean_title(x['label'])}" for x in k["ssh_keys"]] or ["  (none)"]
-    if k["hardware_keys"]:
+    out += [f"  {_clean_title(x['label'])}" for x in ssh_keys] or ["  (none)"]
+    if hardware_keys:
         out.append("hardware_keys:")
-        out += [f"  {_clean_title(x['label'])}" for x in k["hardware_keys"]]
+        out += [f"  {_clean_title(x['label'])}" for x in hardware_keys]
     out.append("known_hosts:")
     out += [f"  {_clean_title(_mask_address(x['hostnames']) if mask_kh else x['hostnames'])}\t{_clean_title(x['key_type']) or '-'}"
-            for x in k["known_hosts"]] or ["  (none)"]
+            for x in known_hosts] or ["  (none)"]
     return "\n".join(out)
 
 
@@ -2524,7 +2762,7 @@ async def open_sftp(host: str, side: str = "auto", directory: str | None = None,
                     try:
                         hostkey = await p.call("answerHostKey", plan["address"], mode)
                     except RuntimeError as e:      # several prompts name it: leave to the human
-                        hostkey_err = str(e)
+                        hostkey_err = _mask_address_in_text(str(e), plan.get("address"))
             result = {**plan, "status": status,
                       "session_id": pane["session_id"] if mine else None,
                       "directory": pane["directory"] if mine else None,
@@ -2597,22 +2835,35 @@ UPLOAD_DENY_HOME = (
     ".mylogin.cnf", ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials",
     ".oci", ".boto", ".s3cfg", ".config/doctl", ".config/op", ".databrickscfg",
     ".config/sops", ".config/age", ".authinfo", ".vault_pass",
+    # Windows & additional cross-platform credential/history locations.
+    "_netrc",
+    "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
+    "AppData/Roaming/gcloud", "AppData/Local/gcloud",
+    "AppData/Roaming/gh", "AppData/Local/GitHub CLI",
+    "AppData/Roaming/op", "AppData/Local/op",
+    "AppData/Roaming/solana", "AppData/Roaming/rclone",
+    "AppData/Roaming/postgresql",
+    ".local/share/keyrings", ".pki",
 )
 # Dotfiles worth copying between machines, which often hold an exported token: refused
 # only when their content matches a secret pattern.
 UPLOAD_SCAN_NAMES = {".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile",
-                     ".bash_login", ".profile", "config.fish"}
+                     ".bash_login", ".profile", "config.fish", ".gitconfig"}
 UPLOAD_SCAN_LIMIT = 1024 * 1024
+_UPLOAD_HEAD_SCAN_BYTES = 256 * 1024
+_UPLOAD_TAIL_SCAN_BYTES = 64 * 1024
 # Key directories wherever they appear (backups, other users' homes, mounted volumes).
 UPLOAD_DENY_NAMES = {".ssh", ".gnupg", ".aws", ".kube", ".azure", ".gcloud"}
 
 _SENSITIVE_SAFE_NAMES = {".env.example", ".env.sample", ".env.template"}
-_SENSITIVE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn")
+_SENSITIVE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn",
+                         ".ppk", ".kdb", ".age", ".hc", ".tc", ".rdg")
 _SENSITIVE_SSH_KEYS = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk")
 _SENSITIVE_EXACT_NAMES = {
-    ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc",
+    ".netrc", "_netrc", ".git-credentials", ".pgpass", "pgpass.conf", ".npmrc", ".pypirc",
     "credentials.json", "kubeconfig", "terraform.tfstate", "terraform.tfstate.backup",
     "claude_desktop_config.json", "secrets.yaml", "secrets.yml", "secrets.json", "secrets.toml",
+    "consolehost_history.txt", "putty.rnd", "id_xmss",
 }
 
 
@@ -2630,13 +2881,42 @@ def _is_sensitive_filename(name: str) -> str | None:
     if not low.endswith(".pub") and (
             low in _SENSITIVE_SSH_KEYS or any(low.startswith(k + ".") for k in _SENSITIVE_SSH_KEYS)):
         return "SSH private key filename"
-    if low.startswith(".") and low.endswith("_history"):
+    if low.endswith("_history.txt") or (
+            low.startswith(".") and (low.endswith("_history") or low == ".histfile")):
         return "shell/tool history file"
     if low in _SENSITIVE_EXACT_NAMES:
         return "credential/state filename"
     if low.startswith(("client_secret", "service-account")) and low.endswith(".json"):
         return "service credential JSON"
     return None
+
+
+_HIGH_CONFIDENCE_UPLOAD_SECRET_RULES: tuple[re.Pattern, ...] = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
+    re.compile(r"(?m)^PuTTY-User-Key-File-\d+:"),
+    re.compile(r"(?m)^AGE-SECRET-KEY-1[0-9A-Z]{58}\b"),
+    re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-)[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\b(?:hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,})\b"),
+)
+
+
+def _holds_high_confidence_secret(path: Path) -> bool:
+    """Scan the head and tail of a regular file for high-confidence private-key or token
+    markers without rejecting large binaries/archives."""
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        head = f.read(_UPLOAD_HEAD_SCAN_BYTES)
+        tail = b""
+        if size > _UPLOAD_HEAD_SCAN_BYTES:
+            f.seek(max(_UPLOAD_HEAD_SCAN_BYTES, size - _UPLOAD_TAIL_SCAN_BYTES))
+            tail = f.read(_UPLOAD_TAIL_SCAN_BYTES)
+    sample = (head + (b"\n" + tail if tail else b"")).decode("utf-8", errors="replace")
+    return any(r.search(sample) for r in _HIGH_CONFIDENCE_UPLOAD_SECRET_RULES)
 
 
 _DOTFILE_SECRET_RE = re.compile(
@@ -2700,9 +2980,14 @@ def _check_upload_source(path: Path) -> None:
     reason = _is_sensitive_filename(path.name)
     if reason:
         raise ValueError(f"upload refused: {path.name} matches protected {reason}; nothing uploaded")
-    if path.name.casefold() in UPLOAD_SCAN_NAMES and path.is_file() and _holds_secret(path):
+    is_git_config = len(parts) >= 2 and parts[-2:] == [".git", "config"]
+    if (path.name.casefold() in UPLOAD_SCAN_NAMES or is_git_config) and path.is_file() and _holds_secret(path):
         raise ValueError(f"upload refused: {path.name} looks like it holds a secret; "
                          "nothing uploaded")
+    if (path.is_file() and not _env_bool("TERMIUS_ALLOW_SECRET_UPLOAD", False)
+            and _holds_high_confidence_secret(path)):
+        raise ValueError(f"upload refused: {path.name} contains private key or credential "
+                         "material; nothing uploaded")
     if path.exists():
         nlink = path.stat().st_nlink
         if nlink > 1 and not _env_bool("TERMIUS_ALLOW_HARDLINK_UPLOAD", False):

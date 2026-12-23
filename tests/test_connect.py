@@ -19,6 +19,9 @@ class ConnectBridge(FakeBridge):
         self.extra_tabs = extra_tabs            # tabs opened per connect (>1 = ambiguous)
         self._pending = {}
 
+    def _hosts(self):
+        return self.hosts
+
     def _sessions(self):
         out = super()._sessions()
         for s in out:

@@ -88,6 +88,9 @@ class FakeBridge:
     async def call(self, fn, *args):
         return getattr(self, "_" + fn)(*args)
 
+    def _hosts(self):
+        return []
+
     def _sessions(self):
         return [{"id": t.id, "title": t.name, "name": t.name, "protocol": t.protocol,
                  "host": t.name if t.protocol == "ssh" else None,

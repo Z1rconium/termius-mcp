@@ -278,8 +278,11 @@ changed-key dialogs are never accepted automatically.
    `~/.aws`, `~/.netrc`, browser profiles, `~/.gemini`, `~/.cursor`, macOS
    keychains, Termius data and `Crystalnix.Termius_*` package dirs) and sensitive
    filenames (`.env*`, `*.pem`, `*.key`, `id_ed25519`, `*history`, etc.) are
-   refused on the resolved path. A value that names no directory (such as `:`) is
-   a configuration error.
+   refused on the resolved path, alongside PowerShell `PSReadLine` history,
+   `*.ppk`, `*.age`, `_netrc`, `.gitconfig`/`.git/config` secrets, and regular
+   files whose head or tail contains high-confidence private-key or token markers
+   (`TERMIUS_ALLOW_SECRET_UPLOAD=1` overrides the general content scan). A value
+   that names no directory (such as `:`) is a configuration error.
 4. By default (`on_conflict="ask"`, or `TERMIUS_SFTP_OVERWRITE=ask`), if a matching
    remote file already exists, `sftp_upload` pauses before starting the transfer and
    returns `status="awaiting_confirmation"` (`needs_confirmation=true`,
@@ -316,8 +319,9 @@ example from a race), `sftp_upload` stops waiting immediately and returns
 - Claims coordinate cooperating MCP processes. They do not block human typing or
   prevent a local process from connecting directly to the debug port.
 - `TERMIUS_CONNECT_ALLOW` is enforced across all tools (hosts, terminals, input,
-  SFTP listings, and uploads), not only `connect_host`. Local terminal sessions
-  (`protocol == "local"`) are blocked by default (`TERMIUS_ALLOW_LOCAL_TERMINAL=1`
+  SFTP listings, uploads, and `list_keychain` when enabled), not only
+  `connect_host`. Non-remote terminal sessions (any protocol outside `ssh`,
+  `mosh`, and `telnet`) are blocked by default (`TERMIUS_ALLOW_LOCAL_TERMINAL=1`
   opts in).
 - Terminal output is redacted for common secret patterns by default
   (`TERMIUS_REDACT_SECRETS=0` disables this) and wrapped in
